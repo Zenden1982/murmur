@@ -10,7 +10,7 @@ use proto::{
 use tower_http::{services::ServeDir, trace::TraceLayer};
 
 use crate::{
-    AppState, SESSION_TTL, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, servers, voice,
+    AppState, SESSION_TTL, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, servers, voice,
     db::{self},
     error::{AppError, AppResult},
     extract::{ApiJson, AuthUser, ClientIp},
@@ -34,7 +34,9 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/sessions/{id}", delete(account::revoke_session))
         .route("/auth/password", post(account::change_password))
         .route("/gifs/search", get(gifs::search))
-        .route("/gifs/media", get(gifs::media))        .route("/auth/delete", post(account::delete_account))
+        .route("/gifs/media", get(gifs::media))
+        .route("/gifs/attach", post(gifs::attach))
+        .route("/auth/delete", post(account::delete_account))
         .route("/me", get(profile::me).patch(profile::update))
         .route(
             "/me/avatar",
@@ -105,6 +107,10 @@ pub fn router(state: AppState) -> Router {
         .route("/servers/{id}/members/@me", delete(servers::leave))
         .route("/servers/{id}/members/{uid}", delete(servers::kick))
         .route("/servers/{id}/members/{uid}/role", axum::routing::put(servers::set_role))
+        .route("/servers/{id}/members/{uid}/roles", axum::routing::put(roles::set_member_roles))
+        .route("/servers/{id}/roles", get(roles::list).post(roles::create))
+        .route("/servers/{id}/roles/order", axum::routing::put(roles::reorder))
+        .route("/servers/{id}/roles/{rid}", axum::routing::patch(roles::update).delete(roles::delete))
         .route("/servers/{id}/members/{uid}/disconnect", post(servers::disconnect))
         .route("/servers/{id}/bans", get(servers::bans).post(servers::ban))
         .route("/servers/{id}/bans/{uid}", delete(servers::unban))

@@ -137,3 +137,59 @@ async fn any_file_upload_and_download() {
     let (st, _, _, _) = s.t.call_raw(Method::POST, "/uploads?file=1&name=huge.bin", Some(&s.member.0), too_big).await;
     assert!(st == StatusCode::UNPROCESSABLE_ENTITY || st == StatusCode::PAYLOAD_TOO_LARGE, "{st}");
 }
+
+/// Снять у @everyone сервера указанные права (остальные — по умолчанию).
+async fn strip_everyone(s: &S, srv: i64, bits: u32) {
+    let (st, v) = s.t.call(Method::GET, &format!("/servers/{srv}/roles"), Some(&s.owner.0), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let roles: Vec<proto::Role> = serde_json::from_value(v).unwrap();
+    let rid = roles.iter().find(|r| r.is_everyone).unwrap().id;
+    let (st, v) = s.t.call(Method::PATCH, &format!("/servers/{srv}/roles/{rid}"), Some(&s.owner.0), Some(json!({"permissions": proto::perm::EVERYONE_DEFAULT & !bits}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
+async fn server_of(s: &S) -> i64 {
+    sqlx::query_scalar("SELECT server_id FROM channels WHERE id = ?").bind(s.text).fetch_one(&s.t.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn no_send_messages_403() {
+    let s = setup_server().await;
+    let srv = server_of(&s).await;
+    strip_everyone(&s, srv, proto::perm::SEND_MESSAGES).await;
+    let (st, v) = s.t.call(Method::POST, &format!("/channels/{}/messages", s.text), Some(&s.member.0), Some(json!({"content": "привет"}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    // владелец пишет всегда
+    s.say(&s.owner.0, "я", vec![]).await;
+    // в ЛС право сервера не действует
+    let (st, v) = s.t.call(Method::POST, "/friends/requests", Some(&s.member.0), Some(json!({"name": "other"}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (st, v) = s.t.call(Method::POST, &format!("/friends/{}/accept", s.member.1), Some(&s.other.0), None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = s.t.call(Method::POST, "/dms", Some(&s.member.0), Some(json!({"user_id": s.other.1}))).await;
+    assert!(st == StatusCode::OK || st == StatusCode::CREATED, "{v}");
+    let dm = v["id"].as_i64().unwrap();
+    let (st, v) = s.t.call(Method::POST, &format!("/channels/{dm}/messages"), Some(&s.member.0), Some(json!({"content": "лс"}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+}
+
+#[tokio::test]
+async fn new_reaction_needs_add_reactions() {
+    let s = setup_server().await;
+    let srv = server_of(&s).await;
+    let m = s.say(&s.owner.0, "эй", vec![]).await;
+    let put = |tok: &str, name: &str| {
+        let uri = format!("/messages/{}/reactions/{name}", m.id);
+        let tok = tok.to_string();
+        let t = &s.t;
+        async move { t.call(Method::PUT, &uri, Some(&tok), None).await.0 }
+    };
+    // владелец ставит «fire», потом у @everyone забираем право
+    assert_eq!(put(&s.owner.0, "fire").await, StatusCode::NO_CONTENT);
+    strip_everyone(&s, srv, proto::perm::ADD_REACTIONS).await;
+    // новый вид — 403, уже стоящий — 204, снять свою — 204
+    assert_eq!(put(&s.member.0, "heart").await, StatusCode::FORBIDDEN);
+    assert_eq!(put(&s.member.0, "fire").await, StatusCode::NO_CONTENT);
+    let (st, _) = s.t.call(Method::DELETE, &format!("/messages/{}/reactions/fire", m.id), Some(&s.member.0), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

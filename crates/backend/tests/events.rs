@@ -106,7 +106,7 @@ async fn kicked_stops_receiving() {
 }
 
 #[tokio::test]
-async fn layout_and_role_events() {
+async fn layout_events() {
     let t = setup().await;
     let a = t.user("okabe").await;
     let g = t.user("mayuri").await;
@@ -119,16 +119,6 @@ async fn layout_and_role_events() {
             assert_eq!(server_id, sa.id);
             assert!(layout.channels.iter().any(|c| c.name == "новый"));
         }
-        e => panic!("{e:?}"),
-    }
-    let moder = sa.roles.iter().find(|r| r.position == 1).unwrap().id;
-    t.call(Method::PUT, &format!("/servers/{}/members/{}/role", sa.id, g.1), Some(&a.0), Some(json!({"role_id": moder}))).await;
-    match s.next().await {
-        ServerEvent::MemberUpserted { member, .. } => assert_eq!(member.role_id, moder),
-        e => panic!("{e:?}"),
-    }
-    match s.next().await {
-        ServerEvent::ServerUpserted { server } => assert_eq!(server.my_role_id, moder),
         e => panic!("{e:?}"),
     }
 }

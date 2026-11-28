@@ -524,9 +524,31 @@ impl Api {
         self.call::<(), _>(Method::DELETE, &format!("/servers/{id}/members/@me"), None).await
     }
 
-    pub async fn set_role(&self, id: i64, user_id: i64, role_id: i64) -> ApiResult<Member> {
-        let body = proto::SetRoleRequest { role_id };
-        self.call(Method::PUT, &format!("/servers/{id}/members/{user_id}/role"), Some(&body)).await
+    pub async fn create_role(&self, id: i64, name: &str) -> ApiResult<proto::Role> {
+        self.call(Method::POST, &format!("/servers/{id}/roles"), Some(&proto::CreateRoleRequest { name: name.to_string() })).await
+    }
+
+    pub async fn update_role(&self, id: i64, rid: i64, req: &proto::UpdateRoleRequest) -> ApiResult<proto::Role> {
+        self.call(Method::PATCH, &format!("/servers/{id}/roles/{rid}"), Some(req)).await
+    }
+
+    pub async fn delete_role(&self, id: i64, rid: i64) -> ApiResult<()> {
+        self.call::<(), _>(Method::DELETE, &format!("/servers/{id}/roles/{rid}"), None).await
+    }
+
+    /// Порядок ролей сверху вниз (без @everyone); в ответе — все роли сервера.
+    pub async fn reorder_roles(&self, id: i64, role_ids: Vec<i64>) -> ApiResult<Vec<proto::Role>> {
+        self.call(Method::PUT, &format!("/servers/{id}/roles/order"), Some(&proto::RolesOrderRequest { role_ids })).await
+    }
+
+    /// Полный набор ролей человека (без @everyone).
+    pub async fn set_member_roles(&self, id: i64, user_id: i64, role_ids: Vec<i64>) -> ApiResult<Member> {
+        self.call(Method::PUT, &format!("/servers/{id}/members/{user_id}/roles"), Some(&proto::SetMemberRolesRequest { role_ids })).await
+    }
+
+    /// Гифка из поиска → вложение на сервере (сервер сам скачивает и проверяет файл).
+    pub async fn gif_attach(&self, url: &str) -> ApiResult<Attachment> {
+        self.call(Method::POST, "/gifs/attach", Some(&proto::GifAttachRequest { url: url.to_string() })).await
     }
 
     pub async fn kick(&self, id: i64, user_id: i64) -> ApiResult<()> {

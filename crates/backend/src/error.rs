@@ -17,6 +17,8 @@ pub enum AppError {
     /// Голосовой канал заполнен (лимит).
     ChannelFull,
     NameTaken,
+    /// Старый клиент вызвал устаревший запрос (например, одна роль вместо списка ролей).
+    UpdateRequired,
     Validation(String),
     BadRequest(String),
     RateLimited { retry_after_secs: u64 },
@@ -72,6 +74,7 @@ impl IntoResponse for AppError {
                 "name_taken",
                 "это имя уже занято".into(),
             ),
+            AppError::UpdateRequired => (StatusCode::CONFLICT, "update_required", "Обновите Murmur".into()),
             AppError::Validation(m) => (StatusCode::UNPROCESSABLE_ENTITY, "validation", m.clone()),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),
             AppError::RateLimited { .. } => (

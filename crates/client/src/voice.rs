@@ -67,12 +67,30 @@ pub fn toggle_mute_target(self_muted: bool, deafened: bool) -> bool {
     !(self_muted || deafened)
 }
 
+/// Горячая клавиша микрофона: новое «заглушён» или None — включать нельзя (нет права говорить), клавиша ничего не делает.
+pub fn hotkey_mute_target(self_muted: bool, deafened: bool, can_speak: bool) -> Option<bool> {
+    let target = toggle_mute_target(self_muted, deafened);
+    (target || can_speak).then_some(target)
+}
+
+/// `TrackSource::Microphone` в протоколе LiveKit (`can_publish_sources`).
+const LK_SOURCE_MICROPHONE: i32 = 2;
+
+/// Пускает ли LiveKit наш микрофон: публиковать можно и источник разрешён (пустой список — разрешены все).
+fn lk_allows_mic(can_publish: bool, sources: &[i32]) -> bool {
+    can_publish && (sources.is_empty() || sources.contains(&LK_SOURCE_MICROPHONE))
+}
+
 #[derive(Debug, Clone)]
 pub enum Cmd {
     Join(Channel),
     Leave,
     SetSelfMuted(bool),
     SetDeafened(bool),
+    /// Есть ли право говорить в канале (роли сервера). Без него микрофон не публикуется и не включается
+    /// (ни кнопкой, ни горячей клавишей); дали право в канале — микрофон публикуется (заглушённым).
+    /// Приложение шлёт его перед каждым `Join` и при смене прав.
+    SetCanSpeak(bool),
     /// Горячая клавиша: переключить микрофон (как кнопка в интерфейсе) / звук.
     ToggleMute,
     ToggleDeafen,
@@ -177,6 +195,8 @@ pub struct VoiceState {
     pub link: crate::link::LinkState,
     pub self_muted: bool,
     pub deafened: bool,
+    /// Движок знает, что говорить можно (`Cmd::SetCanSpeak`).
+    pub can_speak: bool,
     pub ptt_enabled: bool,
     pub ptt_held: bool,
     /// Микрофон реально передаётся.
@@ -264,6 +284,7 @@ impl Default for VoiceState {
             link: crate::link::LinkState::Fine,
             self_muted: false,
             deafened: false,
+            can_speak: true,
             ptt_enabled: false,
             ptt_held: false,
             transmitting: false,
@@ -376,6 +397,7 @@ pub fn spawn(
         prefs,
         self_muted: false,
         deafened: false,
+        can_speak: true,
         ptt_held: false,
         ptt_release_at: None,
         rejoin: None,
@@ -437,6 +459,8 @@ struct Engine {
     prefs: AudioPrefs,
     self_muted: bool,
     deafened: bool,
+    /// Право говорить в текущем канале (`Cmd::SetCanSpeak`).
+    can_speak: bool,
     ptt_held: bool,
     ptt_release_at: Option<Instant>,
     rejoin: Option<Rejoin>,
@@ -713,6 +737,41 @@ impl Engine {
         }
     }
 
+    /// Можно ли публиковать микрофон: есть право говорить и LiveKit уже пускает источник «microphone»
+    /// (после выдачи права сервер обновляет LiveKit с задержкой; без этого публикация висела бы до таймаута).
+    fn mic_allowed(&self, lp: &LocalParticipant) -> bool {
+        self.can_speak && lp.permission().is_none_or(|p| lk_allows_mic(p.can_publish, &p.can_publish_sources))
+    }
+
+    /// Право говорить — в состояние; сняли — микрофон заглушить.
+    fn note_can_speak(&mut self, can: bool) {
+        if self.can_speak != can {
+            log::info!("право говорить: {can}");
+        }
+        self.can_speak = can;
+        if !can {
+            self.self_muted = true;
+        }
+        self.set(|s| s.can_speak = can);
+        self.apply_mic();
+    }
+
+    /// Привести микрофон в комнате к правам: права нет — снять трек, появилось — опубликовать.
+    async fn sync_mic(&mut self) {
+        let Some(lp) = self.room.as_ref().map(|(r, _)| r.local_participant()) else { return };
+        let allowed = self.mic_allowed(&lp);
+        if !allowed && let Some(old) = self.mic.take() {
+            log::info!("микрофон снят: нет права говорить");
+            if let Ok(Err(e)) = tokio::time::timeout(IO_TIMEOUT, lp.unpublish_track(&old.sid())).await {
+                log::warn!("снятие микрофона: {e}");
+            }
+        } else if allowed && self.mic.is_none() {
+            log::info!("право говорить появилось — публикую микрофон");
+            self.mic = self.publish_mic(&lp).await;
+        }
+        self.apply_mic();
+    }
+
     /// Новые флаги обработки WebRTC — новый микрофонный трек (старый снимается).
     async fn republish_mic(&mut self) {
         let Some(lp) = self.room.as_ref().map(|(r, _)| r.local_participant()) else { return };
@@ -799,11 +858,17 @@ impl Engine {
             }
             Cmd::SetSelfMuted(m) => self.set_self_muted(m),
             Cmd::SetDeafened(d) => self.set_deafened(d),
-            Cmd::ToggleMute => {
-                let target = toggle_mute_target(self.self_muted, self.deafened);
-                self.set_self_muted(target);
-                self.play_hotkey(if target { Sound::MuteOn } else { Sound::MuteOff });
+            Cmd::SetCanSpeak(can) => {
+                self.note_can_speak(can);
+                self.sync_mic().await;
             }
+            Cmd::ToggleMute => match hotkey_mute_target(self.self_muted, self.deafened, self.can_speak) {
+                Some(target) => {
+                    self.set_self_muted(target);
+                    self.play_hotkey(if target { Sound::MuteOn } else { Sound::MuteOff });
+                }
+                None => log::info!("горячая клавиша микрофона: нет права говорить"),
+            },
             Cmd::ToggleDeafen => {
                 let target = !self.deafened;
                 self.set_deafened(target);
@@ -926,6 +991,8 @@ impl Engine {
     }
 
     fn set_self_muted(&mut self, m: bool) {
+        // Без права говорить микрофон не включается (ни кнопкой, ни горячей клавишей).
+        let m = m || !self.can_speak;
         self.self_muted = m;
         if !m && self.deafened {
             // Включить микрофон в «наушниках выкл» = снять и глушение звука (как в Discord).
@@ -974,14 +1041,9 @@ impl Engine {
             tokio::select! {
                 r = &mut connect => break r,
                 cmd = recv_cmd(&mut self.rx) => match cmd {
-                    Some(Cmd::SetSelfMuted(m)) => {
-                        self.self_muted = m;
-                        if !m && self.deafened {
-                            self.deafened = false;
-                            self.apply_volumes();
-                        }
-                        self.apply_mic();
-                    }
+                    Some(Cmd::SetSelfMuted(m)) => self.set_self_muted(m),
+                    // комнаты ещё нет: микрофон опубликуется (или нет) в try_join по этому праву
+                    Some(Cmd::SetCanSpeak(can)) => self.note_can_speak(can),
                     Some(Cmd::SetDeafened(d)) => {
                         self.deafened = d;
                         self.apply_volumes();
@@ -1092,7 +1154,14 @@ impl Engine {
             }
         }
         self.apply_processing();
-        let mic = self.publish_mic(&room.local_participant()).await;
+        // Без права говорить микрофон не публикуем: LiveKit его не пустит, а мы ждали бы таймаута и показали ошибку.
+        let lp = room.local_participant();
+        let mic = if self.mic_allowed(&lp) {
+            self.publish_mic(&lp).await
+        } else {
+            log::info!("микрофон не публикуется: нет права говорить");
+            None
+        };
         // Переподключение во время трансляции: тот же источник — в новую комнату.
         let mut republish_failed = false;
         if let Some(st) = &mut self.stream {
@@ -1396,6 +1465,8 @@ impl Engine {
             | RoomEvent::TrackUnmuted { .. }
             | RoomEvent::ActiveSpeakersChanged { .. }
             | RoomEvent::ParticipantNameChanged { .. } => self.refresh_peers(false),
+            // Сервер поменял наши права в LiveKit (роли): микрофон — по новым правам.
+            RoomEvent::ParticipantPermissionChanged { participant: Participant::Local(_), .. } => self.sync_mic().await,
             RoomEvent::Reconnecting => self.set(|s| s.conn = Conn::Reconnecting),
             RoomEvent::Reconnected => {
                 self.set(|s| s.conn = Conn::Connected);
@@ -2588,6 +2659,22 @@ mod tests {
         assert!(!super::toggle_mute_target(false, true));
         assert!(super::toggle_mute_target(false, false));
         assert!(!super::toggle_mute_target(true, false));
+    }
+
+    #[test]
+    fn hotkey_cannot_unmute_without_speak() {
+        assert_eq!(super::hotkey_mute_target(true, false, false), None, "включить нельзя — ни звука MuteOff, ни эфира");
+        assert_eq!(super::hotkey_mute_target(false, true, false), None, "и из «звук выкл» тоже");
+        assert_eq!(super::hotkey_mute_target(false, false, false), Some(true), "заглушить — можно");
+        assert_eq!(super::hotkey_mute_target(true, false, true), Some(false));
+    }
+
+    #[test]
+    fn livekit_mic_permission() {
+        assert!(super::lk_allows_mic(true, &[]), "пустой список — все источники");
+        assert!(super::lk_allows_mic(true, &[1, super::LK_SOURCE_MICROPHONE]));
+        assert!(!super::lk_allows_mic(true, &[1, 3, 4]), "без микрофона");
+        assert!(!super::lk_allows_mic(false, &[]), "публиковать нельзя вовсе");
     }
 
     use super::*;

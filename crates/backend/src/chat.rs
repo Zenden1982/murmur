@@ -84,6 +84,8 @@ pub(crate) struct ChatTarget {
     pub audience: Audience,
     /// ЛС: (собеседник, кто открыл диалог).
     pub dm: Option<(i64, i64)>,
+    /// Участник сервера с итоговыми правами (Some — канал сервера, None — ЛС).
+    pub member: Option<perm::MemberCtx>,
 }
 
 /// Текстовый канал сервера, где ты участник, или твой ЛС. Чужой — NotFound.
@@ -96,13 +98,13 @@ pub(crate) async fn chat_target(state: &AppState, id: i64, user_id: i64) -> AppR
         .ok_or(AppError::NotFound)?;
     if ch.server_id.is_none() {
         let (other, opened_by) = crate::dm::dm_member(db, id, user_id).await?.ok_or(AppError::NotFound)?;
-        return Ok(ChatTarget { audience: Audience::Users(vec![user_id, other]), dm: Some((other, opened_by)) });
+        return Ok(ChatTarget { audience: Audience::Users(vec![user_id, other]), dm: Some((other, opened_by)), member: None });
     }
     let (m, ch) = perm::channel_member(db, id, user_id).await?;
     if ch.kind != "text" {
         return Err(AppError::BadRequest("это не текстовый канал".into()));
     }
-    Ok(ChatTarget { audience: Audience::Server(m.server_id), dm: None })
+    Ok(ChatTarget { audience: Audience::Server(m.server_id), dm: None, member: Some(m) })
 }
 
 /// Реакции на сообщения (одним запросом): message_id → реакции в порядке первой постановки.
@@ -258,6 +260,9 @@ pub async fn send_message(
         .chat_limiter
         .check(user.id)
         .map_err(|retry_after_secs| AppError::RateLimited { retry_after_secs })?;
+    if let Some(m) = &target.member {
+        m.require(proto::perm::SEND_MESSAGES)?;
+    }
     let content = req.content.trim().to_string();
     if content.chars().count() > limits::MESSAGE_MAX {
         return Err(AppError::Validation(format!(
@@ -282,6 +287,23 @@ pub async fn send_message(
     }
     if content.is_empty() && ids.is_empty() && sticker.is_none() {
         return Err(AppError::Validation("пустое сообщение".into()));
+    }
+
+    // свои файлы и картинки — только с ATTACH_FILES (GIF из поиска и стикеры — без него); до вставки сообщения
+    if let Some(m) = &target.member
+        && !ids.is_empty()
+    {
+        let mut q = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM attachments WHERE source IS NULL AND uploader_id = ");
+        q.push_bind(user.id).push(" AND id IN (");
+        let mut sep = q.separated(", ");
+        for aid in &ids {
+            sep.push_bind(*aid);
+        }
+        q.push(")");
+        let own: i64 = q.build_query_scalar().fetch_one(&state.inner.db).await?;
+        if own > 0 {
+            m.require(proto::perm::ATTACH_FILES)?;
+        }
     }
 
     let mut tx = state.inner.db.begin().await?;
@@ -367,6 +389,11 @@ async fn react(state: &AppState, user_id: i64, mid: i64, name: &str, on: bool) -
         .bind(mid)
         .fetch_one(db)
         .await?;
+        if has == 0
+            && let Some(m) = &target.member
+        {
+            m.require(proto::perm::ADD_REACTIONS)?;
+        }
         if has == 0 && distinct >= proto::REACTIONS_PER_MESSAGE_MAX as i64 {
             return Err(AppError::Validation("слишком много разных реакций".into()));
         }
@@ -472,7 +499,7 @@ pub async fn upload(
         }
         return save_file(&state, &user, body, &name).await;
     }
-    save_upload(&state, &user, body, &name).await
+    save_upload(&state, &user, body, &name, None).await
 }
 
 /// Имя файла для показа: без пути и управляющих символов, не длиннее `FILE_NAME_MAX`; пустое — «file».
@@ -527,7 +554,8 @@ async fn save_file(state: &AppState, user: &AuthUser, body: Bytes, name: &str) -
 }
 
 /// Проверить и сохранить картинку как неотправленное вложение (общая часть `POST /uploads` и GIF из Klipy).
-pub(crate) async fn save_upload(state: &AppState, user: &AuthUser, raw: Bytes, name: &str) -> AppResult<(StatusCode, Json<Attachment>)> {
+/// `source` — откуда она (`Some("gif")` — из поиска GIF; для таких вложений ATTACH_FILES не нужен).
+pub(crate) async fn save_upload(state: &AppState, user: &AuthUser, raw: Bytes, name: &str, source: Option<&str>) -> AppResult<(StatusCode, Json<Attachment>)> {
     // Проверка и очистка (EXIF/GPS, текстовые чанки, комментарии GIF), лимиты декодирования.
     let (body, mime, w, h) = tokio::task::spawn_blocking(move || crate::media::sanitize_chat(&raw))
         .await
@@ -541,8 +569,8 @@ pub(crate) async fn save_upload(state: &AppState, user: &AuthUser, raw: Bytes, n
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("запись файла: {e}")))?;
     let id = sqlx::query(
-        "INSERT INTO attachments (uploader_id, kind, mime, size, width, height, file_name, storage_key, created_at)
-         VALUES (?, 'image', ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO attachments (uploader_id, kind, mime, size, width, height, file_name, storage_key, created_at, source)
+         VALUES (?, 'image', ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(user.id)
     .bind(mime)
@@ -552,6 +580,7 @@ pub(crate) async fn save_upload(state: &AppState, user: &AuthUser, raw: Bytes, n
     .bind(name)
     .bind(&key)
     .bind(now())
+    .bind(source)
     .execute(&state.inner.db)
     .await?
     .last_insert_rowid();

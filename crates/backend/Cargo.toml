@@ -16,6 +16,7 @@ imagesize = "0.15.0"
 gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 livekit-api = { version = "0.10.2", default-features = false, features = ["access-token", "services", "webhooks", "rustls-tls-webpki-roots"] }
+livekit-protocol = "0.8.3"
 proto = { path = "../proto" }
 # Обновления клиента с официального сервера (UPDATES_UPSTREAM), если своих выпусков нет.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

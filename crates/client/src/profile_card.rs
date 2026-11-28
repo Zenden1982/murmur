@@ -77,6 +77,27 @@ pub fn about(ui: &mut Ui, about: Option<&str>) {
     }
 }
 
+/// Роли человека на сервере плашками: цветная точка (без цвета — серая) и имя; @everyone не показывается.
+pub fn roles(ui: &mut Ui, roles: &[&proto::Role]) {
+    if roles.is_empty() {
+        return;
+    }
+    let p = t::p();
+    ui.add_space(6.0);
+    ui.label(RichText::new("РОЛИ").font(t::bold(11.5)).color(p.text_muted));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for r in roles {
+            egui::Frame::new().fill(p.surface_3).corner_radius(CornerRadius::same(kit::R_PILL)).inner_margin(egui::Margin { left: 8, right: 10, top: 3, bottom: 3 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, r.color.map(t::rgb).unwrap_or(p.text_faint));
+                ui.label(RichText::new(&r.name).size(12.5).color(p.text));
+            });
+        }
+    });
+}
+
 /// Рамка карточки (фон, обводка, скругление).
 pub fn frame() -> egui::Frame {
     let p = t::p();

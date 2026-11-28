@@ -1,12 +1,12 @@
-//! Настройки сервера: слева меню (Профиль сервера, Участники, Приглашения, Баны, Роли и Модерация — «скоро»),
+//! Настройки сервера: слева меню (Профиль сервера, Участники, Роли — `roles_ui`, Приглашения, Баны, Модерация — «скоро»),
 //! справа — раздел. «Профиль сервера»: название, значок, баннер (узор или своя картинка 960×480), цвет, описание и живой
 //! предпросмотр (шапка боковой панели + карточка приглашения).
 
 use std::sync::mpsc as std_mpsc;
 
-use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ph;
-use proto::{Ban, Invite, Role, limits, perm};
+use proto::{Ban, Invite, Member, Role, ServerEvent, limits, perm};
 
 use crate::api::{self, Api};
 use crate::kit::{self, ButtonKind};
@@ -17,7 +17,7 @@ use crate::theme as t;
 /// Что можно сделать с участником (по моим правам и иерархии).
 #[derive(Debug, Default, PartialEq)]
 pub struct MemberActions {
-    /// Роли, которые можно назначить (пусто — пункта «Роль» нет).
+    /// Роли, которые можно выдать или снять (пусто — пункта «Роли» нет).
     pub roles: Vec<Role>,
     pub disconnect: bool,
     pub kick: bool,
@@ -29,10 +29,18 @@ pub fn member_actions(model: &Model, server: i64, user: i64) -> MemberActions {
         return MemberActions::default();
     }
     let has = |p| model.has_perm(server, p);
+    // Как на сервере: выдавать можно только роли без битов, которых нет у меня (владельцу и ADMINISTRATOR — любые).
+    let mine = model.my_perms(server);
     let roles = if has(perm::MANAGE_ROLES) {
         model
             .server(server)
-            .map(|s| s.roles.iter().filter(|r| model.can_assign(server, r.id)).cloned().collect())
+            .map(|s| {
+                s.roles
+                    .iter()
+                    .filter(|r| model.can_assign(server, r.id) && (mine == perm::ALL || r.permissions & !mine == 0))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -40,10 +48,20 @@ pub fn member_actions(model: &Model, server: i64, user: i64) -> MemberActions {
     MemberActions { roles, disconnect: has(perm::DISCONNECT), kick: has(perm::KICK), ban: has(perm::BAN) }
 }
 
+/// Роли человека после галочки: роль была — снять, не было — добавить (прочие, в т. ч. не мои, остаются).
+pub fn toggle_role(current: &[i64], role: i64) -> Vec<i64> {
+    if current.contains(&role) {
+        current.iter().copied().filter(|&r| r != role).collect()
+    } else {
+        current.iter().copied().chain([role]).collect()
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Overview,
     Members,
+    Roles,
     Bans,
     Invites,
 }
@@ -58,6 +76,9 @@ enum Confirm {
 enum Ev {
     /// Действие выполнено (`refresh` — перечитать баны/приглашения).
     Done { res: Result<(), String>, refresh: bool },
+    /// Роли человека выданы: ответ сервера сразу в модель (событие MemberUpserted может прийти позже следующей
+    /// галочки — тогда она ушла бы со старым списком и сняла бы первую роль).
+    MemberRoles { server: i64, res: Result<Member, String> },
     Bans(Result<Vec<Ban>, String>),
     Invites(Result<Vec<Invite>, String>),
     Icon(Result<Option<image::DynamicImage>, String>),
@@ -73,6 +94,7 @@ pub struct ServerSettings {
     rx: std_mpsc::Receiver<Ev>,
     server: Option<i64>,
     tab: Tab,
+    roles: crate::roles_ui::RolesTab,
     name: String,
     bans: Option<Result<Vec<Ban>, String>>,
     invites: Option<Result<Vec<Invite>, String>>,
@@ -85,12 +107,16 @@ pub struct ServerSettings {
     description: String,
     banner: Option<String>,
     color: Option<String>,
+    /// Отладка (скриншоты): у этого человека меню участника и «Роли» открыты сами.
+    #[cfg(debug_assertions)]
+    debug_roles_menu: Option<i64>,
 }
 
 impl ServerSettings {
     pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context, api: Api) -> Self {
         let (tx, rx) = std_mpsc::channel();
         Self {
+            roles: crate::roles_ui::RolesTab::new(rt.clone(), ctx.clone()),
             rt,
             ctx,
             api,
@@ -109,6 +135,8 @@ impl ServerSettings {
             description: String::new(),
             banner: None,
             color: None,
+            #[cfg(debug_assertions)]
+            debug_roles_menu: None,
         }
     }
 
@@ -138,6 +166,22 @@ impl ServerSettings {
         self.busy = false;
         self.error = None;
         self.icon_preview = None;
+        self.roles.reset();
+    }
+
+    /// Отладка (скриншоты): MURMUR_OPEN_SERVER_SETTINGS=roles — сразу вкладка «Роли».
+    #[cfg(debug_assertions)]
+    pub fn debug_tab(&mut self, name: &str) {
+        if name == "roles" {
+            self.tab = Tab::Roles;
+        }
+    }
+
+    /// Отладка (скриншоты): MURMUR_OPEN_MEMBER_ROLES=<id> — вкладка «Участники», у человека открыто меню → «Роли».
+    #[cfg(debug_assertions)]
+    pub fn debug_member_roles(&mut self, uid: i64) {
+        self.tab = Tab::Members;
+        self.debug_roles_menu = Some(uid);
     }
 
     fn spawn(&self, fut: impl std::future::Future<Output = Ev> + Send + 'static) {
@@ -168,7 +212,8 @@ impl ServerSettings {
         self.spawn(async move { Ev::Invites(api.server_invites(server).await.map_err(|e| e.message)) });
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self, model: &mut Model) {
+        self.roles.poll();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Ev::Done { res, refresh } => {
@@ -184,6 +229,13 @@ impl ServerSettings {
                                 }
                             }
                         }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Ev::MemberRoles { server, res } => {
+                    self.busy = false;
+                    match res {
+                        Ok(member) => model.apply(&ServerEvent::MemberUpserted { server_id: server, member }),
                         Err(e) => self.error = Some(e),
                     }
                 }
@@ -222,11 +274,13 @@ impl ServerSettings {
             tabs.push((Some(Tab::Overview), ph::PAINT_BRUSH, "Профиль сервера"));
         }
         tabs.push((Some(Tab::Members), ph::USERS, "Участники"));
+        if perm::has(perms, perm::MANAGE_ROLES) {
+            tabs.push((Some(Tab::Roles), ph::SHIELD_CHECK, "Роли"));
+        }
         tabs.push((Some(Tab::Invites), ph::USER_PLUS, "Приглашения"));
         if perm::has(perms, perm::BAN) {
             tabs.push((Some(Tab::Bans), ph::PROHIBIT, "Баны"));
         }
-        tabs.push((None, ph::SHIELD_CHECK, "Роли · скоро"));
         tabs.push((None, ph::GAVEL, "Модерация · скоро"));
         if !tabs.iter().any(|(t, _, _)| *t == Some(self.tab)) {
             self.tab = Tab::Members;
@@ -259,11 +313,17 @@ impl ServerSettings {
                 ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, t::p().border));
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
+                    // у «Ролей» — свои прокрутки у списка и у правки
+                    if self.tab == Tab::Roles {
+                        self.roles.show(ui, model, &self.api, server);
+                        return;
+                    }
                     egui::ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| match self.tab {
                         Tab::Overview => self.ui_overview(ui, model, people, &s),
                         Tab::Members => self.ui_members(ui, model, people, server),
                         Tab::Bans => self.ui_bans(ui, people, server),
                         Tab::Invites => self.ui_invites(ui, model, server),
+                        Tab::Roles => {}
                     });
                     if let Some(e) = &self.error {
                         ui.add_space(8.0);
@@ -287,7 +347,7 @@ impl ServerSettings {
                 }
             }
         }
-        if res == kit::ModalResult::Closed && self.confirm.is_none() && self.crop.is_none() {
+        if res == kit::ModalResult::Closed && self.confirm.is_none() && self.crop.is_none() && !self.roles.is_confirming() {
             self.server = None;
         }
     }
@@ -508,16 +568,17 @@ impl ServerSettings {
     }
 
     fn ui_members(&mut self, ui: &mut Ui, model: &Model, people: &People, server: i64) {
-        let Some(s) = model.server(server) else { return };
+        if model.server(server).is_none() {
+            return;
+        }
         let mut list: Vec<_> = model.members.get(&server).cloned().unwrap_or_default();
-        let pos = |rid: i64| s.roles.iter().find(|r| r.id == rid).map(|r| r.position).unwrap_or(0);
-        list.sort_by_key(|m| (-pos(m.role_id), people.resolve(m.user.clone()).shown_name().to_lowercase()));
+        list.sort_by_key(|m| (std::cmp::Reverse(model.position_of(server, m.user.id)), people.resolve(m.user.clone()).shown_name().to_lowercase()));
         let in_voice: Vec<i64> = model.channels(server).iter().flat_map(|c| model.in_voice(c.id).to_vec()).collect();
         ui.label(RichText::new(format!("{} участников", list.len())).size(13.0).color(t::p().text_muted));
         ui.add_space(6.0);
         for m in list {
             let u = people.resolve(m.user.clone());
-            let role = s.roles.iter().find(|r| r.id == m.role_id).map(|r| r.name.clone()).unwrap_or_default();
+            let role = model.member_roles(server, u.id).iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
             let acts = member_actions(model, server, u.id);
             let owner_here = model.is_owner(server) && Some(u.id) != model.me;
             ui.horizontal(|ui| {
@@ -535,14 +596,40 @@ impl ServerSettings {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let r = kit::icon_button(ui, ph::DOTS_THREE, kit::IconState::Normal, "Действия");
-                    egui::Popup::menu(&r).width(240.0).show(|ui| {
-                        for role in &acts.roles {
-                            let cur = role.id == m.role_id;
-                            let text = format!("Роль: {}{}", role.name, if cur { " (сейчас)" } else { "" });
-                            if kit::menu_item(ui, egui_phosphor::fill::SHIELD, &text, false).clicked() && !cur {
-                                let (api, uid, rid) = (self.api.clone(), u.id, role.id);
-                                self.act(false, async move { api.set_role(server, uid, rid).await.map(|_| ()) });
+                    #[allow(unused_mut)]
+                    let mut menu = egui::Popup::menu(&r).width(240.0);
+                    #[cfg(debug_assertions)]
+                    let debug_open = self.debug_roles_menu == Some(u.id);
+                    #[cfg(debug_assertions)]
+                    if debug_open {
+                        menu = menu.open(true);
+                    }
+                    menu.show(|ui| {
+                        if !acts.roles.is_empty() {
+                            let item = kit::menu_item(ui, egui_phosphor::fill::SHIELD, "Роли", false);
+                            ui.painter().text(pos2(item.rect.right() - 14.0, item.rect.center().y), Align2::CENTER_CENTER, ph::CARET_RIGHT, t::font(14.0), t::p().text_muted);
+                            #[cfg(debug_assertions)]
+                            if debug_open {
+                                let sub = egui::containers::menu::SubMenu::id_from_widget_id(item.id);
+                                egui::containers::menu::MenuState::mark_shown(ui.ctx(), sub);
+                                egui::containers::menu::MenuState::from_ui(ui, |st, _| st.open_item = Some(sub));
                             }
+                            // галочки не закрывают меню: можно выдать несколько ролей подряд
+                            let cfg = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                            egui::containers::menu::SubMenu::new().config(cfg).show(ui, &item, |ui| {
+                                ui.set_width(220.0);
+                                for role in &acts.roles {
+                                    let on = m.role_ids.contains(&role.id);
+                                    if role_check(ui, role, on, !self.busy).clicked() {
+                                        let (api, uid, ids) = (self.api.clone(), u.id, toggle_role(&m.role_ids, role.id));
+                                        self.busy = true;
+                                        self.error = None;
+                                        self.spawn(async move {
+                                            Ev::MemberRoles { server, res: api.set_member_roles(server, uid, ids).await.map_err(|e| e.message) }
+                                        });
+                                    }
+                                }
+                            });
                         }
                         if acts.disconnect && in_voice.contains(&u.id) && kit::menu_item(ui, egui_phosphor::fill::PHONE_X, "Выкинуть из голоса", false).clicked() {
                             let (api, uid) = (self.api.clone(), u.id);
@@ -735,6 +822,21 @@ fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(t::semibold(13.0)).color(t::p().text_muted));
 }
 
+/// Строка-галочка роли в меню участника: квадрат, цветная точка, имя.
+fn role_check(ui: &mut Ui, role: &Role, on: bool, enabled: bool) -> egui::Response {
+    let w = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    let hover = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), kit::HOVER_S);
+    let p = t::p();
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(kit::R_ROW), Color32::TRANSPARENT.lerp_to_gamma(p.row_hover, hover));
+    let (icon, font, c) = if on { (egui_phosphor::fill::CHECK_SQUARE, t::icon_fill(18.0), p.accent) } else { (ph::SQUARE, t::font(18.0), p.text_muted) };
+    painter.text(pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, icon, font, c);
+    painter.circle_filled(pos2(rect.left() + 40.0, rect.center().y), 5.0, role.color.map(t::rgb).unwrap_or(p.text_faint));
+    crate::banner::paint_truncated(painter, pos2(rect.left() + 52.0, rect.center().y), Align2::LEFT_CENTER, &role.name, t::semibold(14.0), p.text, rect.width() - 60.0);
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -743,19 +845,19 @@ mod tests {
 
     fn model(my_role: i64) -> Model {
         let roles = vec![
-            Role { id: 10, name: "Владелец".into(), position: 3, permissions: perm::ALL },
-            Role { id: 11, name: "Админ".into(), position: 2, permissions: perm::ALL },
-            Role { id: 12, name: "Модератор".into(), position: 1, permissions: perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT },
-            Role { id: 13, name: "Участник".into(), position: 0, permissions: perm::INVITE },
+            Role { id: 8, name: "@everyone".into(), position: 0, permissions: perm::INVITE, is_everyone: true, ..Default::default() },
+            Role { id: 11, name: "Админ".into(), position: 3, permissions: perm::ALL & !perm::ADMINISTRATOR, ..Default::default() },
+            Role { id: 12, name: "Модератор".into(), position: 2, permissions: perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT, ..Default::default() },
+            Role { id: 13, name: "Участник".into(), position: 1, permissions: perm::INVITE, ..Default::default() },
         ];
         let mut m = Model::with_me(5);
-        m.set_servers(vec![Server { id: 1, name: "s".into(), icon: None, owner_id: 9, roles, my_role_id: my_role, ..Default::default() }]);
+        m.set_servers(vec![Server { id: 1, name: "s".into(), icon: None, owner_id: 9, roles, my_role_id: my_role, my_role_ids: vec![my_role], ..Default::default() }]);
         let u = |id: i64| PublicUser { id, name: format!("u{id}"), display_name: None, avatar: None };
         m.set_members(1, vec![
-            Member { user: u(5), role_id: my_role, online: false, activity: None },
-            Member { user: u(6), role_id: 11, online: false, activity: None },
-            Member { user: u(7), role_id: 13, online: false, activity: None },
-            Member { user: u(9), role_id: 10, online: false, activity: None },
+            Member { user: u(5), role_id: my_role, role_ids: vec![my_role], online: false, activity: None },
+            Member { user: u(6), role_id: 11, role_ids: vec![11], online: false, activity: None },
+            Member { user: u(7), role_id: 13, role_ids: vec![13], online: false, activity: None },
+            Member { user: u(9), role_id: 8, role_ids: vec![], online: false, activity: None }, // владелец без ролей
         ]);
         m
     }
@@ -783,8 +885,64 @@ mod tests {
     }
 
     #[test]
+    fn toggle_role_keeps_others() {
+        assert_eq!(toggle_role(&[11, 13], 13), vec![11], "была — снять");
+        assert_eq!(toggle_role(&[11], 12), vec![11, 12], "не было — добавить, чужая 11 остаётся");
+        assert_eq!(toggle_role(&[], 12), vec![12]);
+    }
+
+    #[test]
     fn nothing_on_myself() {
         let m = model(11);
         assert_eq!(member_actions(&m, 1, 5), MemberActions::default());
+    }
+
+    #[test]
+    fn roles_menu_hides_roles_with_bits_i_lack() {
+        // модератор (12) с MANAGE_ROLES; у «Участника» (13) — бит MANAGE_SERVER, которого у модератора нет
+        let mut m = model(12);
+        let mut s = m.server(1).unwrap().clone();
+        for r in &mut s.roles {
+            match r.id {
+                12 => r.permissions |= perm::MANAGE_ROLES,
+                13 => r.permissions = perm::MANAGE_SERVER,
+                _ => {}
+            }
+        }
+        m.set_servers(vec![s]);
+        assert!(member_actions(&m, 1, 7).roles.is_empty(), "сервер ответил бы 403");
+        // владелец (my_perms == ALL) видит и такие роли
+        let mut m = model(12);
+        let mut s = m.server(1).unwrap().clone();
+        s.owner_id = 5;
+        s.roles.iter_mut().filter(|r| r.id == 13).for_each(|r| r.permissions = perm::MANAGE_SERVER);
+        m.set_servers(vec![s]);
+        assert_eq!(member_actions(&m, 1, 7).roles.iter().map(|r| r.id).collect::<Vec<_>>(), vec![11, 12, 13]);
+    }
+
+    /// Ответ на выдачу ролей сразу попадает в модель: следующая галочка считается уже от нового списка.
+    #[test]
+    fn member_roles_response_updates_model_at_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut ss = ServerSettings::new(rt.handle().clone(), egui::Context::default(), Api::new("http://127.0.0.1:9", None));
+        let mut m = model(11);
+        let member = |ids: Vec<i64>| Member {
+            user: PublicUser { id: 7, name: "u7".into(), display_name: None, avatar: None },
+            role_id: ids.first().copied().unwrap_or(8),
+            role_ids: ids,
+            online: false,
+            activity: None,
+        };
+        ss.busy = true;
+        ss.tx.send(Ev::MemberRoles { server: 1, res: Ok(member(vec![12, 13])) }).unwrap();
+        ss.poll(&mut m);
+        assert!(!ss.busy);
+        let now = &m.members[&1].iter().find(|x| x.user.id == 7).unwrap().role_ids;
+        assert_eq!(now, &vec![12, 13], "без ожидания события MemberUpserted");
+        assert_eq!(toggle_role(now, 12), vec![13], "вторая галочка — от нового списка");
+        ss.busy = true;
+        ss.tx.send(Ev::MemberRoles { server: 1, res: Err("нет прав".into()) }).unwrap();
+        ss.poll(&mut m);
+        assert_eq!((ss.busy, ss.error.as_deref()), (false, Some("нет прав")));
     }
 }

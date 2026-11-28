@@ -28,15 +28,15 @@ async fn migration_moves_existing_data() {
     let roles: Vec<(String, i64, i64)> =
         sqlx::query_as("SELECT name, position, permissions FROM server_roles WHERE server_id = 1 ORDER BY position DESC")
             .fetch_all(&pool).await.unwrap();
-    assert_eq!(roles.iter().map(|r| r.1).collect::<Vec<_>>(), vec![3, 2, 1, 0]);
-    // 0010: модератору (и выше) — MANAGE_MESSAGES (128)
-    assert_eq!((roles[2].2, roles[3].2), (15 | 128, 1));
+    assert_eq!(roles.iter().map(|r| r.1).collect::<Vec<_>>(), vec![2, 1, 0]);
+    // 0010: модератору (и выше) — MANAGE_MESSAGES (128); 0011: @everyone получает 65024, «Владельца» больше нет
+    assert_eq!((roles[1].2, roles[2].2), (15 | 128, 1 | 65024));
     assert_eq!(roles[0].2 & 128, 128);
     let members: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT m.user_id, r.position FROM server_members m JOIN server_roles r ON r.id = m.role_id WHERE m.server_id = 1 ORDER BY m.user_id",
     )
     .fetch_all(&pool).await.unwrap();
-    assert_eq!(members, vec![(1, 3), (2, 0), (3, 0)]);
+    assert_eq!(members, vec![(1, 0), (2, 0), (3, 0)]);
     let chans: Vec<(i64, i64, i64)> =
         sqlx::query_as("SELECT id, server_id, position FROM channels ORDER BY id").fetch_all(&pool).await.unwrap();
     assert_eq!(chans, vec![(5, 1, 0), (9, 1, 1)]);
@@ -60,7 +60,7 @@ async fn migration_admins_become_server_admins() {
         "SELECT r.position FROM server_members m JOIN server_roles r ON r.id = m.role_id ORDER BY m.user_id",
     )
     .fetch_all(&pool).await.unwrap();
-    assert_eq!(pos, vec![0, 3, 2]);
+    assert_eq!(pos, vec![0, 0, 2]);
 }
 
 #[tokio::test]
@@ -69,4 +69,77 @@ async fn migration_on_empty_db() {
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM servers").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 0);
+}
+
+/// Сервер на схеме 0010: владелец (u1), админ (u2), модератор (u3), участник (u4). Возвращает id серверной роли по позиции.
+async fn old_server(pool: &sqlx::SqlitePool) -> sqlx::migrate::Migrator {
+    let m = sqlx::migrate!("./migrations");
+    m.run_to(10, pool).await.unwrap();
+    for id in 1..=4 {
+        sqlx::query("INSERT INTO users (id, name, password_hash, is_admin, created_at) VALUES (?, ?, 'x', ?, 0)")
+            .bind(id).bind(format!("u{id}")).bind(if id == 1 { 1 } else { 0 }).execute(pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO servers (id, name, owner_id, created_at) VALUES (1, 's', 1, 0)").execute(pool).await.unwrap();
+    for (name, pos, perms, def) in [("Владелец", 3, 255, 0), ("Админ", 2, 255, 0), ("Модератор", 1, 143, 0), ("Участник", 0, 1, 1)] {
+        sqlx::query("INSERT INTO server_roles (server_id, name, position, permissions, is_default) VALUES (1, ?, ?, ?, ?)")
+            .bind(name).bind(pos).bind(perms).bind(def).execute(pool).await.unwrap();
+    }
+    for (uid, pos) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
+        sqlx::query("INSERT INTO server_members (server_id, user_id, role_id, joined_at) VALUES (1, ?, (SELECT id FROM server_roles WHERE server_id = 1 AND position = ?), 0)")
+            .bind(uid).bind(pos).execute(pool).await.unwrap();
+    }
+    m
+}
+
+#[tokio::test]
+async fn migration_0011_keeps_effective_perms() {
+    let pool = pool().await;
+    let m = old_server(&pool).await;
+    let old: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT m.user_id, r.permissions FROM server_members m JOIN server_roles r ON r.id = m.role_id ORDER BY m.user_id",
+    ).fetch_all(&pool).await.unwrap();
+    m.run(&pool).await.unwrap();
+    // по-новому: OR @everyone + выданные роли; владелец (owner_id) — ALL
+    let new: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT m.user_id,
+                CASE WHEN m.user_id = s.owner_id THEN 65535 ELSE
+                    (SELECT e.permissions FROM server_roles e WHERE e.server_id = m.server_id AND e.is_default = 1)
+                    | COALESCE((SELECT SUM(DISTINCT r.permissions) FROM server_member_roles mr JOIN server_roles r ON r.id = mr.role_id
+                                WHERE mr.server_id = m.server_id AND mr.user_id = m.user_id), 0)
+                END
+         FROM server_members m JOIN servers s ON s.id = m.server_id ORDER BY m.user_id",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(old.len(), 4);
+    for ((uid, o), (uid2, n)) in old.iter().zip(&new) {
+        assert_eq!(uid, uid2);
+        assert_eq!(n & 255, o & 255, "управленческие права u{uid} не изменились");
+        if *uid == 1 { assert_eq!(*n, 65535); } else { assert_eq!(n & !255, 65024, "u{uid}: базовые права"); }
+    }
+}
+
+#[tokio::test]
+async fn migration_0011_drops_owner_role_keeps_members() {
+    let pool = pool().await;
+    let m = old_server(&pool).await;
+    m.run(&pool).await.unwrap();
+    let owners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_roles WHERE position = 3").fetch_one(&pool).await.unwrap();
+    assert_eq!(owners, 0);
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_members").fetch_one(&pool).await.unwrap();
+    assert_eq!(members, 4);
+    let (is_def,): (i64,) = sqlx::query_as("SELECT r.is_default FROM server_members m JOIN server_roles r ON r.id = m.role_id WHERE m.user_id = 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(is_def, 1, "role_id владельца — @everyone");
+    let granted: Vec<(i64, i64)> = sqlx::query_as("SELECT user_id, role_id FROM server_member_roles ORDER BY user_id")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(granted.iter().map(|g| g.0).collect::<Vec<_>>(), vec![2, 3], "админ и модератор сохранили роли, владелец и участник — без выданных");
+}
+
+#[tokio::test]
+async fn migration_0011_everyone_renamed() {
+    let pool = pool().await;
+    let m = old_server(&pool).await;
+    m.run(&pool).await.unwrap();
+    let (name, perms): (String, i64) = sqlx::query_as("SELECT name, permissions FROM server_roles WHERE is_default = 1")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!((name.as_str(), perms), ("@everyone", 1 | 65024));
 }

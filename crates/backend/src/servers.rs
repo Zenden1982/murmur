@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
 };
 use proto::{
-    Ban, BanRequest, CreateServerRequest, Member, PublicUser, Role, Server, ServerEvent, SetRoleRequest, TransferRequest,
+    Ban, BanRequest, CreateServerRequest, Member, PublicUser, Role, Server, ServerEvent, TransferRequest,
     UpdateServerRequest, limits, perm,
 };
 
@@ -39,13 +39,44 @@ pub(crate) async fn public_user(db: &sqlx::SqlitePool, id: i64) -> AppResult<Pub
     Ok(PublicUser { id, name, display_name, avatar })
 }
 
-async fn roles_of(db: &sqlx::SqlitePool, server_id: i64) -> AppResult<Vec<Role>> {
-    let rows: Vec<(i64, String, i32, i64)> =
-        sqlx::query_as("SELECT id, name, position, permissions FROM server_roles WHERE server_id = ? ORDER BY position DESC")
-            .bind(server_id)
-            .fetch_all(db)
-            .await?;
-    Ok(rows.into_iter().map(|(id, name, position, perms)| Role { id, name, position, permissions: perms as u32 }).collect())
+/// Роли сервера сверху вниз (@everyone — последняя).
+pub(crate) async fn roles_of(db: &sqlx::SqlitePool, server_id: i64) -> AppResult<Vec<Role>> {
+    type Row = (i64, String, i32, i64, Option<i64>, bool, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, name, position, permissions, color, hoist, is_default FROM server_roles WHERE server_id = ? ORDER BY position DESC",
+    )
+    .bind(server_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, position, perms, color, hoist, is_everyone)| Role {
+            id,
+            name,
+            position,
+            permissions: perms as u32,
+            color: color.map(|c| c as u32),
+            hoist,
+            is_everyone,
+        })
+        .collect())
+}
+
+/// `role_id` человека на проводе (для клиентов ≤0.4.9, которые считают права по одной роли): у владельца — высшая
+/// роль сервера (@everyone, если других нет), иначе его старый клиент спрятал бы кик, бан и каналы. В БД не пишется.
+async fn wire_role_id(db: &sqlx::SqlitePool, m: &MemberCtx) -> AppResult<i64> {
+    if !m.is_owner {
+        return Ok(m.top_role_id);
+    }
+    highest_role(db, m.server_id).await
+}
+
+async fn highest_role(db: &sqlx::SqlitePool, server_id: i64) -> AppResult<i64> {
+    let id: Option<i64> = sqlx::query_scalar("SELECT id FROM server_roles WHERE server_id = ? ORDER BY position DESC LIMIT 1")
+        .bind(server_id)
+        .fetch_optional(db)
+        .await?;
+    id.ok_or(AppError::NotFound)
 }
 
 /// Сервер глазами участника (с его ролью).
@@ -63,7 +94,8 @@ pub(crate) async fn server_for(db: &sqlx::SqlitePool, server_id: i64, user_id: i
         icon,
         owner_id,
         roles: roles_of(db, server_id).await?,
-        my_role_id: m.role_id,
+        my_role_id: wire_role_id(db, &m).await?,
+        my_role_ids: m.role_ids,
         description,
         banner,
         banner_image,
@@ -85,7 +117,8 @@ pub(crate) async fn member_json(state: &AppState, server_id: i64, user_id: i64) 
     let online = &state.inner.online;
     Ok(Member {
         user: public_user(db, user_id).await?,
-        role_id: m.role_id,
+        role_id: wire_role_id(db, &m).await?,
+        role_ids: m.role_ids,
         online: online.is_online(user_id),
         activity: online.activity(user_id, status),
     })
@@ -106,7 +139,7 @@ pub(crate) async fn publish_member(state: &AppState, server_id: i64, user_id: i6
     Ok(())
 }
 
-/// Новый сервер: стандартные роли, владелец; `default_channels` — «general» (текст) и «General» (голос).
+/// Новый сервер: стандартные роли, владелец (только @everyone — права ему даёт owner_id); `default_channels` — «general» (текст) и «General» (голос).
 pub(crate) async fn insert_server(
     conn: &mut sqlx::SqliteConnection,
     name: &str,
@@ -124,7 +157,7 @@ pub(crate) async fn insert_server(
     sqlx::query("INSERT INTO server_members (server_id, user_id, role_id, joined_at) VALUES (?, ?, ?, ?)")
         .bind(sid)
         .bind(owner)
-        .bind(roles.owner)
+        .bind(roles.everyone)
         .bind(now())
         .execute(&mut *conn)
         .await?;
@@ -315,7 +348,7 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser, Path(id): Pat
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /servers/{id}/transfer` — владелец отдаёт сервер участнику; сам становится админом.
+/// `POST /servers/{id}/transfer` — владелец отдаёт сервер участнику. Роли ничьи не меняются (как в Discord).
 pub async fn transfer(
     State(state): State<AppState>,
     user: AuthUser,
@@ -328,48 +361,59 @@ pub async fn transfer(
         return Err(AppError::BadRequest("вы уже владелец".into()));
     }
     let heir = p::member(&state.inner.db, id, req.user_id).await?;
-    let role = |pos: i32| {
-        sqlx::query_scalar::<_, i64>("SELECT id FROM server_roles WHERE server_id = ? AND position = ?").bind(id).bind(pos)
-    };
-    let owner_role = role(p::OWNER_POSITION).fetch_one(&state.inner.db).await?;
-    let admin_role = role(2).fetch_one(&state.inner.db).await?;
-    let mut tx = state.inner.db.begin().await?;
-    sqlx::query("UPDATE servers SET owner_id = ? WHERE id = ?").bind(heir.user_id).bind(id).execute(&mut *tx).await?;
-    for (uid, rid) in [(heir.user_id, owner_role), (user.id, admin_role)] {
-        sqlx::query("UPDATE server_members SET role_id = ? WHERE server_id = ? AND user_id = ?")
-            .bind(rid)
-            .bind(id)
-            .bind(uid)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
+    sqlx::query("UPDATE servers SET owner_id = ? WHERE id = ?").bind(heir.user_id).bind(id).execute(&state.inner.db).await?;
     tracing::info!(server_id = id, from = user.id, to = heir.user_id, "ownership transferred");
     publish_server(&state, id).await?;
     publish_member(&state, id, heir.user_id).await?;
     publish_member(&state, id, user.id).await?;
+    // Права в голосе: у нового владельца — все, у прежнего — по его ролям.
+    voice::refresh_member(&state, id, heir.user_id).await;
+    voice::refresh_member(&state, id, user.id).await;
     Ok(Json(server_for(&state.inner.db, id, user.id).await?))
 }
 
 /// `GET /servers/{id}/members`
 pub async fn members(State(state): State<AppState>, user: AuthUser, Path(id): Path<i64>) -> AppResult<Json<Vec<Member>>> {
     me_on(&state, id, &user).await?;
-    type Row = (i64, String, Option<String>, Option<String>, i64, Option<String>);
+    let db = &state.inner.db;
+    let everyone = p::default_role(db, id).await?;
+    let owner_id: i64 = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = ?").bind(id).fetch_one(db).await?;
+    let owner_role = highest_role(db, id).await?;
+    type Row = (i64, String, Option<String>, Option<String>, Option<String>);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT u.id, u.name, u.display_name, u.avatar_key, m.role_id, u.status
+        "SELECT u.id, u.name, u.display_name, u.avatar_key, u.status
          FROM server_members m JOIN users u ON u.id = m.user_id WHERE m.server_id = ? ORDER BY m.joined_at, u.id",
     )
     .bind(id)
-    .fetch_all(&state.inner.db)
+    .fetch_all(db)
     .await?;
+    // Роли всех участников одним запросом (по убыванию позиции).
+    let pairs: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT mr.user_id, mr.role_id FROM server_member_roles mr JOIN server_roles r ON r.id = mr.role_id
+         WHERE mr.server_id = ? AND r.is_default = 0 ORDER BY mr.user_id, r.position DESC",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+    let mut role_ids: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    for (uid, rid) in pairs {
+        role_ids.entry(uid).or_default().push(rid);
+    }
     let online = &state.inner.online;
     Ok(Json(
         rows.into_iter()
-            .map(|(uid, name, display_name, avatar, role_id, status)| Member {
-                user: PublicUser { id: uid, name, display_name, avatar },
-                role_id,
-                online: online.is_online(uid),
-                activity: online.activity(uid, status),
+            .map(|(uid, name, display_name, avatar, status)| {
+                // Высшая роль — как в member_json: первая из ролей (по убыванию позиции), иначе @everyone.
+                // У владельца — высшая роль сервера (см. wire_role_id).
+                let role_ids = role_ids.remove(&uid).unwrap_or_default();
+                let role_id = if uid == owner_id { owner_role } else { role_ids.first().copied().unwrap_or(everyone) };
+                Member {
+                    user: PublicUser { id: uid, name, display_name, avatar },
+                    role_id,
+                    role_ids,
+                    online: online.is_online(uid),
+                    activity: online.activity(uid, status),
+                }
             })
             .collect(),
     ))
@@ -406,7 +450,7 @@ pub async fn leave(State(state): State<AppState>, user: AuthUser, Path(id): Path
 
 // ---------------------------------------------------------------- роли и модерация
 
-/// Я и цель на сервере; действовать можно только над ролью строго ниже своей.
+/// Я и цель на сервере; действовать можно только над тем, чья позиция строго ниже моей.
 async fn me_and_target(state: &AppState, server_id: i64, user: &AuthUser, target: i64, need: u32) -> AppResult<(MemberCtx, MemberCtx)> {
     let me = me_on(state, server_id, user).await?;
     me.require(need)?;
@@ -417,35 +461,11 @@ async fn me_and_target(state: &AppState, server_id: i64, user: &AuthUser, target
     Ok((me, t))
 }
 
-/// `PUT /servers/{id}/members/{uid}/role`
-pub async fn set_role(
-    State(state): State<AppState>,
-    user: AuthUser,
-    Path((id, uid)): Path<(i64, i64)>,
-    ApiJson(req): ApiJson<SetRoleRequest>,
-) -> AppResult<Json<Member>> {
-    let (me, _) = me_and_target(&state, id, &user, uid, perm::MANAGE_ROLES).await?;
-    let pos: Option<i32> = sqlx::query_scalar("SELECT position FROM server_roles WHERE id = ? AND server_id = ?")
-        .bind(req.role_id)
-        .bind(id)
-        .fetch_optional(&state.inner.db)
-        .await?;
-    let pos = pos.ok_or_else(|| AppError::BadRequest("нет такой роли на сервере".into()))?;
-    if !me.can_assign(pos) {
-        return Err(AppError::Forbidden);
-    }
-    sqlx::query("UPDATE server_members SET role_id = ? WHERE server_id = ? AND user_id = ?")
-        .bind(req.role_id)
-        .bind(id)
-        .bind(uid)
-        .execute(&state.inner.db)
-        .await?;
-    tracing::info!(server_id = id, by = user.id, user_id = uid, role_id = req.role_id, "role changed");
-    publish_member(&state, id, uid).await?;
-    // у самого человека меняется my_role_id в сервере
-    let server = server_for(&state.inner.db, id, uid).await?;
-    publish(&state, Audience::User(uid), ServerEvent::ServerUpserted { server });
-    Ok(Json(member_json(&state, id, uid).await?))
+/// `PUT /servers/{id}/members/{uid}/role` — одна роль (клиенты ≤0.4.9). Теперь ролей у человека несколько, и этот
+/// запрос стёр бы остальные — старому клиенту отвечаем «Обновите Murmur».
+pub async fn set_role(State(state): State<AppState>, user: AuthUser, Path((id, _uid)): Path<(i64, i64)>) -> AppResult<Json<Member>> {
+    me_on(&state, id, &user).await?;
+    Err(AppError::UpdateRequired)
 }
 
 /// `DELETE /servers/{id}/members/{uid}` — кик.

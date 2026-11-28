@@ -43,6 +43,7 @@ mod servers_ui;
 mod hotkeys;
 mod ptt;
 mod reactions;
+mod roles_ui;
 mod remote;
 mod remote_ui;
 mod sounds;

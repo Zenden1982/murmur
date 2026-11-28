@@ -268,6 +268,7 @@ pub async fn join(State(state): State<AppState>, user: AuthUser, Path(id): Path<
     if row.kind != "voice" {
         return Err(AppError::BadRequest("в текстовый канал нельзя зайти голосом".into()));
     }
+    m.require(perm::CONNECT)?;
     let room = voice::room_name(m.server_id, row.id);
     if let Some(limit) = row.user_limit {
         let roster = state.inner.presence.roster(&room);
@@ -277,13 +278,15 @@ pub async fn join(State(state): State<AppState>, user: AuthUser, Path(id): Path<
     }
     let me = servers::public_user(&state.inner.db, user.id).await?;
     let lk = &state.inner.livekit;
+    let sources = voice::sources_for(m.perms);
     let grants = VideoGrants {
         room_join: true,
         room: room.clone(),
-        can_publish: Some(true),
+        // что публиковать — по правам (SPEAK/CAMERA/STREAM); без них — только слушать
+        can_publish: Some(!sources.is_empty()),
         can_subscribe: Some(true),
         can_publish_data: Some(true),
-        can_publish_sources: ["microphone", "camera", "screen_share", "screen_share_audio"].map(String::from).to_vec(),
+        can_publish_sources: sources.into_iter().map(String::from).collect(),
         // имя задаёт только сервер (из токена) — участник не может переименоваться
         can_update_own_metadata: Some(false),
         ..Default::default()

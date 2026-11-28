@@ -294,6 +294,15 @@ fn apply_visuals(ctx: &egui::Context, pal: &'static Palette) {
     });
 }
 
+/// Цвета ролей (0xRRGGBB) для выбора во вкладке «Роли»: бирюза, небо, синий, индиго, фиолетовый, розовый,
+/// красный, оранжевый, янтарь, зелёный — читаются и на тёмной, и на светлой теме.
+pub const ROLE_COLORS: [u32; 10] = [0x14B8A6, 0x0EA5E9, 0x3B82F6, 0x6366F1, 0x8B5CF6, 0xEC4899, 0xEF4444, 0xF97316, 0xF59E0B, 0x22C55E];
+
+/// Цвет 0xRRGGBB (роли, баннеры) в Color32.
+pub fn rgb(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
 /// Цвет аватара — стабильный по имени (палитра из макета).
 pub fn avatar_color(name: &str) -> Color32 {
     avatar_colors(name).1

@@ -1,58 +1,105 @@
 //! Права на сервере: кто ты на этом сервере и что тебе можно (proto::perm, иерархия ролей).
 
 use proto::perm;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::error::{AppError, AppResult};
 
-/// Участник сервера с его ролью.
+/// Участник сервера: его роли и итоговые права.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberCtx {
     pub server_id: i64,
     pub user_id: i64,
-    pub role_id: i64,
+    /// Роли человека без @everyone, по убыванию позиции.
+    pub role_ids: Vec<i64>,
+    /// Высшая роль (или @everyone, если ролей нет) — для старых клиентов (`role_id`).
+    pub top_role_id: i64,
+    /// Позиция в иерархии: высшая из его ролей; 0 — только @everyone; у владельца — `i32::MAX`.
     pub position: i32,
+    /// Итоговые права (`perm::effective`).
     pub perms: u32,
     pub is_owner: bool,
 }
 
 impl MemberCtx {
     pub fn require(&self, p: u32) -> AppResult<()> {
-        if self.is_owner || perm::has(self.perms, p) { Ok(()) } else { Err(AppError::Forbidden) }
+        if perm::has(self.perms, p) { Ok(()) } else { Err(AppError::Forbidden) }
     }
 
     pub fn require_owner(&self) -> AppResult<()> {
         if self.is_owner { Ok(()) } else { Err(AppError::Forbidden) }
     }
 
-    /// Действовать над человеком (кик, бан, роль, выкинуть из голоса) — только если его роль строго ниже.
-    pub fn can_act_on(&self, target: &MemberCtx) -> bool {
-        !target.is_owner && (self.is_owner || target.position < self.position)
+    /// Действовать над человеком (кик, бан, роли, выкинуть из голоса) — только если его позиция строго ниже;
+    /// над собой и над владельцем — никогда.
+    pub fn can_act_on(&self, t: &MemberCtx) -> bool {
+        !t.is_owner && t.user_id != self.user_id && t.position < self.position
     }
 
-    /// Назначить роль можно только строго ниже своей; «Владелец» (позиция 3) — никогда.
-    pub fn can_assign(&self, role_position: i32) -> bool {
-        role_position < OWNER_POSITION && role_position < self.position
+    /// Создавать/править/двигать/выдавать роль — с MANAGE_ROLES и только строго ниже своей высшей
+    /// (@everyone с позицией 0 — если у тебя есть хоть одна роль или ты владелец).
+    pub fn can_manage_role(&self, role_position: i32) -> bool {
+        perm::has(self.perms, perm::MANAGE_ROLES) && role_position < self.position
+    }
+
+    /// Поменять права роли с `old` на `new`: трогать можно только биты, которые есть у тебя самого
+    /// (владельцу и ADMINISTRATOR — любые).
+    pub fn can_change_bits(&self, old: u32, new: u32) -> bool {
+        self.is_owner || perm::has(self.perms, perm::ADMINISTRATOR) || (old ^ new) & !self.perms == 0
     }
 }
 
-pub const OWNER_POSITION: i32 = 3;
-
 /// Кто ты на сервере. Не участник — NotFound (не раскрываем, что сервер есть).
 pub async fn member(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResult<MemberCtx> {
-    let row: Option<(i64, i32, i64, i64)> = sqlx::query_as(
-        "SELECT m.role_id, r.position, r.permissions, s.owner_id
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT s.owner_id, e.id, e.permissions
          FROM server_members m
-         JOIN server_roles r ON r.id = m.role_id
          JOIN servers s ON s.id = m.server_id
+         JOIN server_roles e ON e.server_id = m.server_id AND e.is_default = 1
          WHERE m.server_id = ? AND m.user_id = ?",
     )
     .bind(server_id)
     .bind(user_id)
     .fetch_optional(db)
     .await?;
-    let (role_id, position, perms, owner_id) = row.ok_or(AppError::NotFound)?;
-    Ok(MemberCtx { server_id, user_id, role_id, position, perms: perms as u32, is_owner: owner_id == user_id })
+    let (owner_id, everyone_id, everyone) = row.ok_or(AppError::NotFound)?;
+    let roles: Vec<(i64, i32, i64)> = sqlx::query_as(
+        "SELECT r.id, r.position, r.permissions
+         FROM server_member_roles mr JOIN server_roles r ON r.id = mr.role_id
+         WHERE mr.server_id = ? AND mr.user_id = ? AND r.is_default = 0
+         ORDER BY r.position DESC",
+    )
+    .bind(server_id)
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    let is_owner = owner_id == user_id;
+    let top = roles.first().map(|&(id, pos, _)| (id, pos)).unwrap_or((everyone_id, 0));
+    Ok(MemberCtx {
+        server_id,
+        user_id,
+        role_ids: roles.iter().map(|r| r.0).collect(),
+        top_role_id: top.0,
+        position: if is_owner { i32::MAX } else { top.1 },
+        perms: perm::effective(everyone as u32, roles.iter().map(|r| r.2 as u32), is_owner),
+        is_owner,
+    })
+}
+
+/// `server_members.role_id` = высшая роль человека (или @everyone) — её видят старые клиенты.
+pub async fn sync_top_role(conn: &mut SqliteConnection, server_id: i64, user_id: i64) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE server_members SET role_id = COALESCE(
+             (SELECT r.id FROM server_member_roles mr JOIN server_roles r ON r.id = mr.role_id
+              WHERE mr.server_id = ?1 AND mr.user_id = ?2 ORDER BY r.position DESC LIMIT 1),
+             (SELECT id FROM server_roles WHERE server_id = ?1 AND is_default = 1))
+         WHERE server_id = ?1 AND user_id = ?2",
+    )
+    .bind(server_id)
+    .bind(user_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Канал и твоё место на его сервере. Канал чужого сервера — NotFound.
@@ -76,31 +123,24 @@ pub async fn is_banned(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResu
     Ok(n > 0)
 }
 
-/// id стандартных ролей сервера.
+/// id стандартных ролей нового сервера.
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub struct DefaultRoles {
-    pub owner: i64,
     pub admin: i64,
     pub moderator: i64,
-    pub member: i64,
+    pub everyone: i64,
 }
 
-/// Стандартные роли (PLAN: владелец/админ/модератор/участник).
-pub const STANDARD_ROLES: [(&str, i32, u32, bool); 4] = [
-    ("Владелец", 3, perm::ALL, false),
-    (
-        "Админ",
-        2,
-        perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_CHANNELS | perm::MANAGE_ROLES | perm::MANAGE_SERVER | perm::MANAGE_MESSAGES,
-        false,
-    ),
-    ("Модератор", 1, perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES, false),
-    ("Участник", 0, perm::INVITE, true),
+/// Стандартные роли нового сервера. «Владельца» как роли нет — его определяет `servers.owner_id`.
+pub const STANDARD_ROLES: [(&str, i32, u32, bool); 3] = [
+    ("@everyone", 0, perm::EVERYONE_DEFAULT, true),
+    ("Админ", 2, perm::ALL & !perm::ADMINISTRATOR, false),
+    ("Модератор", 1, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES, false),
 ];
 
 pub async fn create_default_roles(tx: &mut sqlx::SqliteConnection, server_id: i64) -> AppResult<DefaultRoles> {
-    let mut ids = [0i64; 4];
+    let mut ids = [0i64; 3];
     for (i, (name, position, perms, is_default)) in STANDARD_ROLES.iter().enumerate() {
         ids[i] = sqlx::query(
             "INSERT INTO server_roles (server_id, name, position, permissions, is_default) VALUES (?, ?, ?, ?, ?)",
@@ -114,7 +154,7 @@ pub async fn create_default_roles(tx: &mut sqlx::SqliteConnection, server_id: i6
         .await?
         .last_insert_rowid();
     }
-    Ok(DefaultRoles { owner: ids[0], admin: ids[1], moderator: ids[2], member: ids[3] })
+    Ok(DefaultRoles { everyone: ids[0], admin: ids[1], moderator: ids[2] })
 }
 
 /// Роль «по умолчанию» (для вступающих).
@@ -130,37 +170,77 @@ pub async fn default_role(db: impl sqlx::SqliteExecutor<'_>, server_id: i64) -> 
 mod tests {
     use super::*;
 
-    fn m(position: i32, is_owner: bool) -> MemberCtx {
-        let perms = match position {
-            3 | 2 => perm::ALL,
-            1 => perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT,
-            _ => perm::INVITE,
-        };
-        MemberCtx { server_id: 1, user_id: position as i64 + 10, role_id: position as i64, position, perms, is_owner }
+    fn m(user_id: i64, position: i32, perms: u32, is_owner: bool) -> MemberCtx {
+        let perms = perm::effective(perm::EVERYONE_DEFAULT, [perms], is_owner);
+        MemberCtx { server_id: 1, user_id, role_ids: vec![], top_role_id: 0, position: if is_owner { i32::MAX } else { position }, perms, is_owner }
     }
+
+    const MOD: u32 = perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES;
 
     #[test]
     fn hierarchy() {
-        let (owner, admin, moder, member) = (m(3, true), m(2, false), m(1, false), m(0, false));
-        assert!(owner.can_act_on(&admin));
-        assert!(!admin.can_act_on(&admin));
-        assert!(!admin.can_act_on(&owner));
+        let owner = m(1, 0, 0, true);
+        let admin = m(2, 2, perm::ALL & !perm::ADMINISTRATOR, false);
+        let admin2 = m(3, 2, perm::ALL & !perm::ADMINISTRATOR, false);
+        let moder = m(4, 1, MOD, false);
+        let member = m(5, 0, 0, false);
+        assert!(owner.can_act_on(&admin), "владелец над всеми");
+        assert!(owner.can_act_on(&member));
+        assert!(!owner.can_act_on(&owner), "над собой — нельзя");
+        assert!(!admin.can_act_on(&admin), "над собой — нельзя");
+        assert!(!admin.can_act_on(&admin2), "равные позиции — нельзя");
         assert!(admin.can_act_on(&moder));
         assert!(moder.can_act_on(&member));
-        assert!(!member.can_act_on(&member));
-        assert!(!moder.can_act_on(&owner));
-        // назначать можно только роль строго ниже своей
-        assert!(admin.can_assign(1));
-        assert!(!admin.can_assign(2));
-        assert!(owner.can_assign(2));
-        assert!(!owner.can_assign(3), "владелец не назначается — только передача");
+        assert!(!member.can_act_on(&m(6, 0, 0, false)));
+        for x in [&admin, &moder, &member] {
+            assert!(!x.can_act_on(&owner), "над владельцем — никто");
+        }
+    }
+
+    #[test]
+    fn can_manage_role_needs_perm_and_lower() {
+        let owner = m(1, 0, 0, true);
+        let admin = m(2, 2, perm::MANAGE_ROLES, false);
+        let moder = m(3, 1, MOD, false);
+        let low = m(4, 1, perm::MANAGE_ROLES, false);
+        assert!(owner.can_manage_role(5) && owner.can_manage_role(0));
+        assert!(admin.can_manage_role(1));
+        assert!(admin.can_manage_role(0), "@everyone — ниже любой роли");
+        assert!(!admin.can_manage_role(2), "свою позицию — нельзя");
+        assert!(!admin.can_manage_role(3));
+        assert!(!moder.can_manage_role(0), "без MANAGE_ROLES — нельзя");
+        assert!(low.can_manage_role(0));
+        let everyone_only = m(5, 0, 0, false);
+        let mut ctx = everyone_only.clone();
+        ctx.perms |= perm::MANAGE_ROLES;
+        assert!(!ctx.can_manage_role(0), "без ролей нельзя править даже @everyone");
+    }
+
+    #[test]
+    fn can_change_bits_only_own_bits() {
+        let moder = m(3, 1, perm::KICK | perm::BAN | perm::MANAGE_ROLES, false);
+        let old = perm::KICK;
+        assert!(!moder.can_change_bits(old, old | perm::MANAGE_SERVER), "не может добавить бит, которого нет у себя");
+        assert!(!moder.can_change_bits(perm::MANAGE_SERVER, 0), "и снять тоже");
+        assert!(moder.can_change_bits(old, 0), "свой бит KICK — можно переключить");
+        assert!(moder.can_change_bits(0, perm::KICK | perm::BAN));
+        assert!(moder.can_change_bits(perm::MANAGE_SERVER, perm::MANAGE_SERVER | perm::KICK), "чужой бит не трогаем — можно");
+    }
+
+    #[test]
+    fn administrator_can_change_any_bits() {
+        let admin = m(2, 2, perm::ADMINISTRATOR, false);
+        assert!(admin.can_change_bits(0, perm::ALL));
+        assert!(m(1, 0, 0, true).can_change_bits(perm::ALL, 0), "владелец — любые");
     }
 
     #[test]
     fn require() {
-        assert!(m(0, false).require(perm::INVITE).is_ok());
-        assert!(matches!(m(0, false).require(perm::KICK), Err(AppError::Forbidden)));
-        assert!(m(3, true).require_owner().is_ok());
-        assert!(matches!(m(2, false).require_owner(), Err(AppError::Forbidden)));
+        let member = m(5, 0, 0, false);
+        assert!(member.require(perm::INVITE).is_ok());
+        assert!(matches!(member.require(perm::KICK), Err(AppError::Forbidden)));
+        assert!(m(2, 2, perm::ADMINISTRATOR, false).require(perm::MANAGE_SERVER).is_ok(), "ADMINISTRATOR — все права");
+        assert!(m(1, 0, 0, true).require_owner().is_ok());
+        assert!(matches!(m(2, 2, perm::ADMINISTRATOR, false).require_owner(), Err(AppError::Forbidden)));
     }
 }

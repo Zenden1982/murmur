@@ -335,6 +335,8 @@ impl ChannelsUi {
         let roster = cx.model.in_voice(ch.id);
         let count = if here { cx.my_voice.map(|(_, p)| p.len()).unwrap_or(0) } else { roster.len() };
         let full = voice && !here && ch.user_limit.is_some_and(|l| count as u32 >= l);
+        // без права CONNECT голосовой канал приглушён и не нажимается
+        let no_connect = voice && !here && !cx.model.has_perm(ch.server_id, perm::CONNECT);
         let trailing = match (voice, ch.user_limit) {
             (true, Some(l)) => Some(format!("{count}/{l}")),
             (true, None) if count > 0 => Some(count.to_string()),
@@ -342,7 +344,7 @@ impl ChannelsUi {
         };
         let (icon, active) = if voice { (ph::SPEAKER_HIGH, here) } else { (ph::HASH, cx.open_text == Some(ch.id)) };
         let unread = if voice { 0 } else { cx.unread.count(ch.id) };
-        let mut resp = kit::row_ex(ui, icon, &ch.name, active, trailing.as_deref(), !full, unread);
+        let mut resp = kit::row_ex(ui, icon, &ch.name, active, trailing.as_deref(), !full && !no_connect, unread);
         // выбранный канал — полоска цвета сервера, непрочитанный — короткая белая
         let left = resp.rect.left() - 6.0;
         if active {
@@ -353,7 +355,9 @@ impl ChannelsUi {
             let r = egui::Rect::from_center_size(egui::pos2(left, resp.rect.center().y), vec2(4.0, 10.0));
             ui.painter().rect_filled(r, CornerRadius::same(2), t::p().text);
         }
-        if full {
+        if no_connect {
+            resp = resp.on_hover_text("Нет права подключаться");
+        } else if full {
             resp = resp.on_hover_text("Канал заполнен");
         }
         if manage {
@@ -379,7 +383,7 @@ impl ChannelsUi {
                 }
             });
         }
-        if resp.clicked() && !full {
+        if resp.clicked() && !full && !no_connect {
             *pick = Some(if voice { Pick::Voice(ch.clone()) } else { Pick::Text(ch.id) });
         }
         if !voice {
@@ -388,7 +392,8 @@ impl ChannelsUi {
         match cx.my_voice {
             Some((id, peers)) if id == ch.id => {
                 for p in peers {
-                    let r = crate::app::member_row(ui, p, cx.people);
+                    let color = p.identity.parse::<i64>().ok().and_then(|uid| cx.model.name_color(ch.server_id, uid));
+                    let r = crate::app::member_row(ui, p, cx.people, color);
                     let at = r.interact_pointer_pos().unwrap_or(r.rect.center());
                     if r.clicked()
                         && let Ok(uid) = p.identity.parse::<i64>()
@@ -401,7 +406,7 @@ impl ChannelsUi {
             }
             _ => {
                 for &uid in roster {
-                    let r = roster_row(ui, cx, uid);
+                    let r = roster_row(ui, cx, ch.server_id, uid);
                     if r.clicked() || r.secondary_clicked() {
                         *pick = Some(Pick::Profile(uid, r.interact_pointer_pos().unwrap_or(r.rect.center())));
                     }
@@ -553,7 +558,7 @@ impl ChannelsUi {
 
 /// Человек в голосовом канале (я там не сижу): аватар 20 px и имя.
 /// ЛКМ/ПКМ — карточка профиля (громкость — только у тех, кто в моём звонке).
-fn roster_row(ui: &mut Ui, cx: &ListCtx, uid: i64) -> egui::Response {
+fn roster_row(ui: &mut Ui, cx: &ListCtx, server: i64, uid: i64) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
     let c = pos2(rect.left() + 40.0 + 10.0, rect.center().y);
@@ -564,7 +569,8 @@ fn roster_row(ui: &mut Ui, cx: &ListCtx, uid: i64) -> egui::Response {
         avatar: None,
     });
     cx.people.paint(ui.painter(), c, 10.0, &u, 0.0, false);
-    ui.painter().text(pos2(c.x + 18.0, c.y), Align2::LEFT_CENTER, u.shown_name(), t::semibold(13.5), t::p().text_muted);
+    let color = cx.model.name_color(server, uid).unwrap_or(t::p().text_muted);
+    ui.painter().text(pos2(c.x + 18.0, c.y), Align2::LEFT_CENTER, u.shown_name(), t::semibold(13.5), color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

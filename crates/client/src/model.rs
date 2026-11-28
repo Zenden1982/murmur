@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use eframe::egui::Color32;
 use proto::{Category, Channel, ChannelLayout, Member, PublicUser, Role, Server, ServerEvent, VoiceRoster};
 
 #[derive(Default)]
@@ -134,11 +135,6 @@ impl Model {
         self.members.get(&server).is_some_and(|l| l.iter().any(|m| m.user.id == uid))
     }
 
-    /// Участник сервера.
-    pub fn member(&self, server: i64, uid: i64) -> Option<&Member> {
-        self.members.get(&server).and_then(|l| l.iter().find(|m| m.user.id == uid))
-    }
-
     pub fn server(&self, id: i64) -> Option<&Server> {
         self.servers.iter().find(|s| s.id == id)
     }
@@ -201,6 +197,7 @@ impl Model {
                     && let Some(s) = self.servers.iter_mut().find(|s| s.id == *server_id)
                 {
                     s.my_role_id = member.role_id;
+                    s.my_role_ids = member.role_ids.clone();
                 }
                 if let Some(list) = self.members.get_mut(server_id) {
                     match list.iter_mut().find(|m| m.user.id == member.user.id) {
@@ -250,19 +247,37 @@ impl Model {
         }
     }
 
-    fn my_role(&self, server: i64) -> Option<&Role> {
-        let s = self.server(server)?;
-        s.roles.iter().find(|r| r.id == s.my_role_id)
+    fn everyone(&self, server: i64) -> Option<&Role> {
+        self.server(server)?.roles.iter().find(|r| r.is_everyone)
     }
 
-    fn role_of(&self, server: i64, user: i64) -> Option<&Role> {
-        let s = self.server(server)?;
-        let rid = self.members.get(&server)?.iter().find(|m| m.user.id == user)?.role_id;
-        s.roles.iter().find(|r| r.id == rid)
+    /// Роли человека без @everyone (id): свои — из сервера, чужие — из списка участников.
+    fn role_ids_of(&self, server: i64, user: i64) -> Vec<i64> {
+        if Some(user) == self.me
+            && let Some(s) = self.server(server)
+        {
+            return s.my_role_ids.clone();
+        }
+        self.members.get(&server).and_then(|l| l.iter().find(|m| m.user.id == user)).map(|m| m.role_ids.clone()).unwrap_or_default()
     }
 
+    /// Роли человека по убыванию позиции, без @everyone.
+    pub fn member_roles(&self, server: i64, user: i64) -> Vec<&Role> {
+        let Some(s) = self.server(server) else { return Vec::new() };
+        let ids = self.role_ids_of(server, user);
+        let mut roles: Vec<&Role> = s.roles.iter().filter(|r| !r.is_everyone && ids.contains(&r.id)).collect();
+        roles.sort_by_key(|r| std::cmp::Reverse(r.position));
+        roles
+    }
+
+    /// Итоговые права: @everyone + мои роли; владелец или ADMINISTRATOR — все.
     pub fn my_perms(&self, server: i64) -> u32 {
-        self.my_role(server).map(|r| r.permissions).unwrap_or(0)
+        let Some(me) = self.me else { return 0 };
+        if self.server(server).is_none() {
+            return 0;
+        }
+        let everyone = self.everyone(server).map_or(0, |r| r.permissions);
+        proto::perm::effective(everyone, self.member_roles(server, me).iter().map(|r| r.permissions), self.is_owner(server))
     }
 
     pub fn has_perm(&self, server: i64, p: u32) -> bool {
@@ -273,24 +288,56 @@ impl Model {
         self.me.is_some() && self.server(server).map(|s| s.owner_id) == self.me
     }
 
-    /// Действие над человеком (кик, бан, роль, выкинуть из голоса) — только если его роль строго ниже моей.
+    /// Позиция человека: высшая из его ролей (только @everyone — 0), владелец выше всех.
+    pub fn position_of(&self, server: i64, user: i64) -> i32 {
+        if self.server(server).is_some_and(|s| s.owner_id == user) {
+            return i32::MAX;
+        }
+        self.member_roles(server, user).first().map_or(0, |r| r.position)
+    }
+
+    pub fn my_position(&self, server: i64) -> i32 {
+        self.me.map_or(0, |me| self.position_of(server, me))
+    }
+
+    /// Действие над человеком (кик, бан, роль, выкинуть из голоса) — только если он строго ниже меня по позиции.
     pub fn can_act_on(&self, server: i64, user: i64) -> bool {
         if Some(user) == self.me {
             return false;
         }
-        match (self.my_role(server), self.role_of(server, user)) {
-            (Some(me), Some(them)) => them.position < me.position,
-            _ => false,
-        }
+        let known = self.server(server).is_some_and(|s| s.owner_id == user) || self.members.get(&server).is_some_and(|l| l.iter().any(|m| m.user.id == user));
+        known && self.position_of(server, user) < self.my_position(server)
     }
 
-    /// Назначить можно только роль строго ниже своей (владелец не назначается — он выше всех).
+    /// Выдать роль можно с MANAGE_ROLES и только строго ниже своей высшей (владельцу — любую, кроме @everyone).
     pub fn can_assign(&self, server: i64, role: i64) -> bool {
-        let Some(s) = self.server(server) else { return false };
-        match (self.my_role(server), s.roles.iter().find(|r| r.id == role)) {
-            (Some(me), Some(r)) => r.position < me.position,
-            _ => false,
+        let Some(r) = self.server(server).and_then(|s| s.roles.iter().find(|r| r.id == role)) else { return false };
+        !r.is_everyone && self.has_perm(server, proto::perm::MANAGE_ROLES) && r.position < self.my_position(server)
+    }
+
+    /// Править роль: то же, что выдавать; @everyone — любому с MANAGE_ROLES и хоть одной ролью (или владельцу).
+    pub fn can_edit_role(&self, server: i64, role: i64) -> bool {
+        let Some(r) = self.server(server).and_then(|s| s.roles.iter().find(|r| r.id == role)) else { return false };
+        if r.is_everyone {
+            return self.has_perm(server, proto::perm::MANAGE_ROLES) && self.my_position(server) > 0;
         }
+        self.can_assign(server, role)
+    }
+
+    /// Бит прав в роли менять может только тот, у кого он есть сам (владелец и ADMINISTRATOR — любой).
+    pub fn can_toggle_bit(&self, server: i64, bit: u32) -> bool {
+        self.has_perm(server, bit)
+    }
+
+    /// Цвет имени — у высшей роли, у которой он задан.
+    pub fn name_color(&self, server: i64, user: i64) -> Option<Color32> {
+        self.member_roles(server, user).iter().find_map(|r| r.color).map(crate::theme::rgb)
+    }
+
+    /// Цвета имён всех участников сервера, у кого он есть (для ленты чата).
+    pub fn name_colors(&self, server: i64) -> HashMap<i64, Color32> {
+        let Some(list) = self.members.get(&server) else { return HashMap::new() };
+        list.iter().filter_map(|m| Some((m.user.id, self.name_color(server, m.user.id)?))).collect()
     }
 
     /// Каналы по категориям: без категории — сверху, дальше категории по позиции; внутри — по позиции.
@@ -337,15 +384,19 @@ mod tests {
 
     fn roles() -> Vec<Role> {
         vec![
-            Role { id: 10, name: "Владелец".into(), position: 3, permissions: perm::ALL },
-            Role { id: 11, name: "Админ".into(), position: 2, permissions: perm::ALL & !perm::MANAGE_CHANNELS },
-            Role { id: 12, name: "Модератор".into(), position: 1, permissions: perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT },
-            Role { id: 13, name: "Участник".into(), position: 0, permissions: perm::INVITE },
+            Role { id: 9, name: "@everyone".into(), position: 0, permissions: perm::INVITE, is_everyone: true, ..Default::default() },
+            Role { id: 11, name: "Админ".into(), position: 3, permissions: perm::ALL & !perm::ADMINISTRATOR & !perm::MANAGE_CHANNELS, ..Default::default() },
+            Role { id: 12, name: "Модератор".into(), position: 2, permissions: perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_ROLES, ..Default::default() },
+            Role { id: 13, name: "Участник".into(), position: 1, permissions: perm::INVITE, ..Default::default() },
         ]
     }
 
     fn server(id: i64, my_role: i64) -> Server {
-        Server { id, name: format!("s{id}"), icon: None, owner_id: 1, roles: roles(), my_role_id: my_role, ..Default::default() }
+        Server { id, name: format!("s{id}"), icon: None, owner_id: 1, roles: roles(), my_role_id: my_role, my_role_ids: vec![my_role], ..Default::default() }
+    }
+
+    fn mem(u: i64, role: i64) -> Member {
+        Member { user: user(u, &format!("u{u}")), role_id: role, role_ids: vec![role], online: false, activity: None }
     }
 
     fn user(id: i64, name: &str) -> PublicUser {
@@ -402,7 +453,7 @@ mod tests {
     fn apply_user_updated_changes_member_name() {
         let mut m = Model::default();
         m.set_servers(vec![server(1, 13)]);
-        m.set_members(1, vec![Member { user: user(2, "kurisu"), role_id: 13, online: false, activity: None }]);
+        m.set_members(1, vec![mem(2, 13)]);
         let new = PublicUser { display_name: Some("Курису".into()), ..user(2, "kurisu") };
         m.apply(&ServerEvent::UserUpdated { user: new.clone() });
         assert_eq!(m.members[&1][0].user, new);
@@ -413,10 +464,10 @@ mod tests {
     fn my_perms_from_role() {
         let mut m = Model::with_me(5);
         m.set_servers(vec![server(1, 12)]);
-        assert_eq!(m.my_perms(1), perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT);
+        assert_eq!(m.my_perms(1), perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_ROLES);
         assert_eq!(m.my_perms(99), 0, "чужой сервер — прав нет");
         // Моя роль поменялась событием участника.
-        m.apply(&ServerEvent::MemberUpserted { server_id: 1, member: Member { user: user(5, "me"), role_id: 13, online: false, activity: None } });
+        m.apply(&ServerEvent::MemberUpserted { server_id: 1, member: mem(5, 13) });
         assert_eq!(m.my_perms(1), perm::INVITE);
     }
 
@@ -436,7 +487,7 @@ mod tests {
         m.set_servers(vec![server(1, 13), server(2, 13)]);
         m.apply(&ServerEvent::ServerRemoved { server_id: 2 });
         m.set_layout(2, ChannelLayout { categories: vec![], channels: vec![ch(5, None, 0)] });
-        m.set_members(2, vec![Member { user: user(7, "x"), role_id: 13, online: false, activity: None }]);
+        m.set_members(2, vec![mem(7, 13)]);
         m.apply(&ServerEvent::LayoutChanged { server_id: 2, layout: ChannelLayout { categories: vec![], channels: vec![] } });
         assert!(!m.layouts.contains_key(&2), "раскладка ушедшего сервера не возвращается");
         assert!(!m.members.contains_key(&2));
@@ -474,11 +525,106 @@ mod tests {
     fn hierarchy_can_act_and_assign() {
         let mut m = Model::with_me(5);
         m.set_servers(vec![server(1, 12)]); // модератор
-        m.set_members(1, vec![Member { user: user(5, "me"), role_id: 12, online: false, activity: None }, Member { user: user(6, "a"), role_id: 11, online: false, activity: None }, Member { user: user(7, "b"), role_id: 13, online: false, activity: None }]);
+        m.set_members(1, vec![mem(5, 12), mem(6, 11), mem(7, 13), Member { user: user(8, "bare"), role_id: 9, ..Default::default() }]);
         assert!(!m.can_act_on(1, 6), "админ выше модератора");
         assert!(m.can_act_on(1, 7));
+        assert!(m.can_act_on(1, 8), "только @everyone — позиция 0");
         assert!(!m.can_act_on(1, 5), "над собой — нет");
+        assert!(!m.can_act_on(1, 1), "владельца не трогаем");
         assert!(m.can_assign(1, 13));
         assert!(!m.can_assign(1, 12), "свою роль — нет, только ниже");
+        assert!(!m.can_assign(1, 9), "@everyone не выдаётся");
+    }
+
+    fn me_with(roles: Vec<i64>, owner: bool) -> Model {
+        let mut m = Model::with_me(5);
+        let mut s = server(1, roles.first().copied().unwrap_or(9));
+        s.my_role_ids = roles;
+        if owner {
+            s.owner_id = 5;
+        }
+        m.set_servers(vec![s]);
+        m
+    }
+
+    #[test]
+    fn perms_or_of_roles_and_everyone() {
+        let m = me_with(vec![12, 13], false);
+        assert_eq!(m.my_perms(1), perm::INVITE | perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_ROLES);
+        assert_eq!(me_with(vec![], false).my_perms(1), perm::INVITE, "без ролей — только @everyone");
+    }
+
+    #[test]
+    fn administrator_has_all() {
+        let mut m = me_with(vec![13], false);
+        m.servers[0].roles.push(Role { id: 20, name: "Админ".into(), position: 4, permissions: perm::ADMINISTRATOR, ..Default::default() });
+        m.servers[0].my_role_ids.push(20);
+        assert_eq!(m.my_perms(1), perm::ALL);
+        assert!(m.has_perm(1, perm::MANAGE_CHANNELS));
+        assert!(m.can_toggle_bit(1, perm::BAN));
+    }
+
+    #[test]
+    fn owner_without_roles_has_all() {
+        let m = me_with(vec![], true);
+        assert_eq!(m.my_perms(1), perm::ALL);
+        assert_eq!(m.my_position(1), i32::MAX);
+        assert!(m.can_assign(1, 11));
+        assert!(!m.can_assign(1, 9), "@everyone не выдаётся и владельцу");
+        assert!(m.can_edit_role(1, 9));
+    }
+
+    #[test]
+    fn name_color_from_highest_colored_role() {
+        let mut m = Model::with_me(5);
+        let mut s = server(1, 11);
+        s.my_role_ids = vec![11, 12, 13];
+        s.roles[1].color = None; // высшая без цвета
+        s.roles[2].color = Some(0x112233);
+        s.roles[3].color = Some(0xFF0000);
+        m.set_servers(vec![s]);
+        m.set_members(1, vec![Member { user: user(6, "a"), role_id: 13, role_ids: vec![13], ..Default::default() }, mem(7, 12), Member { user: user(8, "n"), role_id: 9, ..Default::default() }]);
+        assert_eq!(m.name_color(1, 5), Some(Color32::from_rgb(0x11, 0x22, 0x33)), "берётся следующая с цветом");
+        assert_eq!(m.name_color(1, 6), Some(Color32::from_rgb(0xFF, 0, 0)));
+        assert_eq!(m.name_color(1, 8), None, "ролей нет — цвета нет");
+        assert_eq!(m.member_roles(1, 5).iter().map(|r| r.id).collect::<Vec<_>>(), vec![11, 12, 13]);
+    }
+
+    #[test]
+    fn can_assign_only_below_me() {
+        let m = me_with(vec![12], false); // модератор (поз. 2) с MANAGE_ROLES
+        assert!(m.can_assign(1, 13));
+        assert!(!m.can_assign(1, 12));
+        assert!(!m.can_assign(1, 11));
+        assert!(m.can_edit_role(1, 9), "@everyone править можно: я выше 0");
+        assert!(!me_with(vec![13], false).can_assign(1, 9));
+        assert!(!me_with(vec![13], false).can_edit_role(1, 9), "без MANAGE_ROLES — нет");
+    }
+
+    #[test]
+    fn can_toggle_only_own_bits() {
+        let m = me_with(vec![12], false);
+        assert!(m.can_toggle_bit(1, perm::KICK));
+        assert!(!m.can_toggle_bit(1, perm::MANAGE_CHANNELS));
+        assert!(me_with(vec![], true).can_toggle_bit(1, perm::MANAGE_CHANNELS));
+    }
+
+    #[test]
+    fn name_colors_only_colored() {
+        let mut m = Model::with_me(5);
+        m.set_servers(vec![server(1, 13)]);
+        m.servers[0].roles[2].color = Some(0x14B8A6); // Модератор
+        m.set_members(1, vec![mem(6, 12), mem(7, 13)]);
+        assert_eq!(m.name_colors(1), HashMap::from([(6, Color32::from_rgb(0x14, 0xB8, 0xA6))]));
+        assert!(m.name_colors(99).is_empty());
+    }
+
+    #[test]
+    fn member_upserted_for_me_updates_role_ids() {
+        let mut m = Model::with_me(5);
+        m.set_servers(vec![server(1, 13)]);
+        m.apply(&ServerEvent::MemberUpserted { server_id: 1, member: Member { user: user(5, "me"), role_id: 12, role_ids: vec![12, 13], ..Default::default() } });
+        assert_eq!(m.servers[0].my_role_id, 12);
+        assert_eq!(m.servers[0].my_role_ids, vec![12, 13]);
     }
 }

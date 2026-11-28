@@ -240,6 +240,10 @@ pub struct App {
     avatar_crop: Option<crate::crop::CropDialog>,
     /// Канал, из которого уже вышли, потому что он пропал (чтобы не слать Leave каждый кадр).
     left_gone: Option<i64>,
+    /// Когда последний раз сами выключали микрофон/камеру/стрим из-за пропавшего права (не чаще раза в секунду).
+    rights_fix_at: Option<Instant>,
+    /// Какое право говорить уже отправили движку голоса и ждём, пока он его примет (не слать каждый кадр).
+    speak_sent: Option<bool>,
     /// Каналы активного сервера (из модели; в демо — свои).
     channels: Vec<Channel>,
     channels_at: Instant,
@@ -500,6 +504,8 @@ impl App {
             server_settings,
             avatar_crop: None,
             left_gone: None,
+            rights_fix_at: None,
+            speak_sent: None,
             channels: Vec::new(),
             channels_at: Instant::now(),
             settings_open: false,
@@ -625,6 +631,10 @@ impl App {
     #[cfg(debug_assertions)]
     fn start_demo(&mut self) {
         self.demo = true;
+        // MURMUR_DEMO_ME_ROLE=<id роли> — я не владелец (владеет mayuri), а с этой ролью (вкладка «Роли» с недоступным)
+        let me_role = std::env::var("MURMUR_DEMO_ME_ROLE").ok().and_then(|v| v.parse::<i64>().ok());
+        let owner_id = if me_role.is_some() { 2 } else { 1 };
+        let me_roles = vec![me_role.unwrap_or(4)];
         self.set_me(User { id: 1, name: "tester".into(), is_admin: false, display_name: Some("Тестер".into()), avatar: None, dm_from_servers: false, ..Default::default() });
         let ch = |id: i64, name: &str, kind: ChannelKind, position: i32| proto::Channel {
             id,
@@ -639,11 +649,53 @@ impl App {
             id: 1,
             name: "Лаборатория".into(),
             icon: None,
-            owner_id: 1,
-            roles: vec![proto::Role { id: 1, name: "Владелец".into(), position: 3, permissions: proto::perm::ALL }],
-            my_role_id: 1,
+            owner_id,
+            roles: demo_roles(),
+            my_role_id: me_roles.first().copied().unwrap_or(1),
+            my_role_ids: me_roles.clone(),
             ..Default::default()
         }]);
+        // MURMUR_DEMO_DENY=send,attach,connect,speak,camera,stream — снять эти права у @everyone (запреты в интерфейсе)
+        if let Ok(v) = std::env::var("MURMUR_DEMO_DENY") {
+            use proto::perm;
+            let deny = v.split(',').fold(0, |acc, w| {
+                acc | match w.trim() {
+                    "send" => perm::SEND_MESSAGES,
+                    "attach" => perm::ATTACH_FILES,
+                    "connect" => perm::CONNECT,
+                    "speak" => perm::SPEAK,
+                    "camera" => perm::CAMERA,
+                    "stream" => perm::STREAM,
+                    _ => 0,
+                }
+            });
+            for r in self.model.servers.iter_mut().flat_map(|s| s.roles.iter_mut()).filter(|r| r.is_everyone) {
+                r.permissions &= !deny;
+            }
+        }
+        let u = |id: i64, name: &str| proto::PublicUser { id, name: name.into(), display_name: None, avatar: None };
+        let m = |user: proto::PublicUser, role_ids: Vec<i64>| proto::Member { user, role_id: role_ids.first().copied().unwrap_or(1), role_ids, online: true, activity: None };
+        self.model.set_members(1, vec![
+            m(u(1, "tester"), me_roles.clone()),
+            m(u(2, "mayuri"), vec![3]),
+            m(u(3, "kurisu"), vec![4, 2]),
+            m(u(4, "daru"), vec![2]),
+            m(u(5, "ruka"), vec![5]),
+        ]);
+        // MURMUR_OPEN_SERVER_SETTINGS=1|roles — настройки демо-сервера (roles — сразу вкладка «Роли»)
+        if let Ok(v) = std::env::var("MURMUR_OPEN_SERVER_SETTINGS") {
+            self.server_settings.open(&self.model, 1);
+            self.server_settings.debug_tab(&v);
+        }
+        // MURMUR_OPEN_PROFILE=<id> — карточка профиля участника демо-сервера
+        if let Some(uid) = std::env::var("MURMUR_OPEN_PROFILE").ok().and_then(|v| v.parse::<i64>().ok()) {
+            self.members.open_card(uid, pos2(560.0, 120.0), Some(1));
+        }
+        // MURMUR_OPEN_MEMBER_ROLES=<id> — настройки → «Участники», у человека открыто меню → «Роли»
+        if let Some(uid) = std::env::var("MURMUR_OPEN_MEMBER_ROLES").ok().and_then(|v| v.parse::<i64>().ok()) {
+            self.server_settings.open(&self.model, 1);
+            self.server_settings.debug_member_roles(uid);
+        }
         self.channels = vec![
             ch(3, "общий", ChannelKind::Text, 0),
             ch(4, "учёба", ChannelKind::Text, 1),
@@ -735,7 +787,7 @@ impl App {
             if let Some(ch) = all.into_iter().find(|c| c.id == id) {
                 self.model.set_active(ch.server_id);
                 self.sync_channels();
-                self.voice.send(Cmd::Join(ch));
+                self.join_voice(ch);
             }
         }
         // Отладка: MURMUR_OPEN_TEXT=<id канала> — сразу открыть текстовый канал.
@@ -743,12 +795,13 @@ impl App {
         if let Some(id) = std::env::var("MURMUR_OPEN_TEXT").ok().and_then(|v| v.parse::<i64>().ok()) {
             self.view = View::Text(id);
         }
-        // Отладка (скриншоты): MURMUR_OPEN_SERVER_SETTINGS=1 — настройки активного сервера;
+        // Отладка (скриншоты): MURMUR_OPEN_SERVER_SETTINGS=1 — настройки активного сервера (=roles — вкладка «Роли»);
         // MURMUR_OPEN_PROFILE=<id> — карточка профиля человека с активного сервера.
         #[cfg(debug_assertions)]
         if let Some(sid) = self.model.active {
-            if std::env::var_os("MURMUR_OPEN_SERVER_SETTINGS").is_some() {
+            if let Ok(v) = std::env::var("MURMUR_OPEN_SERVER_SETTINGS") {
                 self.server_settings.open(&self.model, sid);
+                self.server_settings.debug_tab(&v);
             }
             if let Some(uid) = std::env::var("MURMUR_OPEN_PROFILE").ok().and_then(|v| v.parse::<i64>().ok()) {
                 self.members.open_card(uid, pos2(560.0, 120.0), Some(sid));
@@ -786,6 +839,46 @@ impl App {
             log::info!("канал {} больше недоступен — выхожу из голоса", ch.id);
             self.left_gone = Some(ch.id);
             self.voice.send(Cmd::Leave);
+        }
+    }
+
+    /// Войти в голосовой канал: сначала право говорить в нём (без него движок не публикует микрофон), потом вход.
+    fn join_voice(&self, ch: Channel) {
+        self.voice.send(Cmd::SetCanSpeak(VoiceRights::of(&self.model, Some(&ch)).speak));
+        self.voice.send(Cmd::Join(ch));
+    }
+
+    /// Право говорить/камеру/стрим сняли, пока я в голосе, — выключить у себя (бэкенд публикацию уже не пускает).
+    /// Право говорить сменилось — сообщить движку голоса (он снимет или опубликует микрофон).
+    fn enforce_voice_rights(&mut self, vs: &VoiceState) {
+        if self.demo {
+            return;
+        }
+        let rights = VoiceRights::of(&self.model, vs.channel.as_ref());
+        if rights.speak == vs.can_speak {
+            self.speak_sent = None;
+        } else if vs.channel.is_some() && self.speak_sent != Some(rights.speak) {
+            self.speak_sent = Some(rights.speak);
+            self.voice.send(Cmd::SetCanSpeak(rights.speak));
+        }
+        if vs.conn != Conn::Connected {
+            return;
+        }
+        let fix = rights.fixes(!vs.self_muted, vs.camera_on, vs.stream.is_some());
+        if fix == (false, false, false) || self.rights_fix_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.rights_fix_at = Some(Instant::now());
+        let (mute, camera, stream) = fix;
+        log::info!("права в голосе сняты: микрофон {mute}, камера {camera}, трансляция {stream} — выключаю");
+        if mute {
+            self.voice.send(Cmd::SetSelfMuted(true));
+        }
+        if camera {
+            self.voice.send(Cmd::SetCamera { on: false, device: self.settings.camera_device.clone() });
+        }
+        if stream {
+            self.voice.send(Cmd::StopStream);
         }
     }
 
@@ -1196,7 +1289,7 @@ impl App {
             }
             match crate::dms::incoming_window(ui.ctx(), &self.people, &dm) {
                 Some(true) => {
-                    self.voice.send(Cmd::Join(crate::dms::call_channel(&dm)));
+                    self.join_voice(crate::dms::call_channel(&dm));
                     self.view = View::Dm(dm.id);
                 }
                 Some(false) => {
@@ -1238,7 +1331,7 @@ impl App {
             };
             match crate::dms::incoming_window_for(ui.ctx(), &self.people, ("incoming-group", gc.id), &host, &sub) {
                 Some(true) => {
-                    self.voice.send(Cmd::Join(crate::dms::group_channel(gc.id)));
+                    self.join_voice(crate::dms::group_channel(gc.id));
                     self.view = View::Voice;
                 }
                 Some(false) => {
@@ -1811,6 +1904,7 @@ impl App {
         self.debug_rc(&vs);
         self.chat.ensure_stream();
         self.leave_if_gone(&vs);
+        self.enforce_voice_rights(&vs);
         self.sync_focus(ui, &vs);
         self.speech_repaint(ui, &vs);
         self.ui_remote(ui.ctx(), &vs);
@@ -1833,7 +1927,10 @@ impl App {
             View::Voice if vs.channel.as_ref().is_none_or(|c| !crate::dms::is_dm(c)) => self.model.active,
             _ => None,
         };
-        if let Some(sid) = members_server.filter(|_| self.settings.members_open && !self.demo) {
+        // отладка (скриншоты): MURMUR_DEMO_MEMBERS=1 — список участников и в демо
+        let demo_members = cfg!(debug_assertions) && self.demo && std::env::var_os("MURMUR_DEMO_MEMBERS").is_some();
+        let members_server = if demo_members { Some(1) } else { members_server };
+        if let Some(sid) = members_server.filter(|_| self.settings.members_open && (!self.demo || demo_members)) {
             let speaking: Vec<i64> = vs.peers.iter().filter(|p| p.speaking).filter_map(|p| p.identity.parse().ok()).collect();
             egui::Panel::right("members")
                 .exact_size(crate::members_ui::WIDTH)
@@ -1878,6 +1975,13 @@ impl App {
                 egui::CentralPanel::no_frame().frame(Frame::new().fill(t::p().bg)).show(ui, |ui| {
                     let manage = !crate::dms::is_dm(&ch) && (self.model.is_owner(ch.server_id) || self.model.has_perm(ch.server_id, proto::perm::MANAGE_MESSAGES));
                     self.chat.set_manage_messages(manage);
+                    let (send, attach, colors, in_server) = if crate::dms::is_dm(&ch) {
+                        (true, true, HashMap::new(), false)
+                    } else {
+                        let s = ch.server_id;
+                        (self.model.has_perm(s, proto::perm::SEND_MESSAGES), self.model.has_perm(s, proto::perm::ATTACH_FILES), self.model.name_colors(s), true)
+                    };
+                    self.chat.set_access(send, attach, colors, in_server);
                     self.chat.ui(ui, &ch, modal, &self.people);
                 });
             }
@@ -2290,7 +2394,7 @@ impl App {
                 let here = vs.channel.as_ref().is_some_and(|c| c.id == ch.id) && vs.conn == Conn::Connected;
                 // уже в этом канале — просто вернуться к сцене (из чата)
                 if !here {
-                    self.voice.send(Cmd::Join(ch));
+                    self.join_voice(ch);
                 }
                 self.view = View::Voice;
             }
@@ -2328,16 +2432,20 @@ impl App {
         for ch in voice {
             let active = vs.channel.as_ref().is_some_and(|c| c.id == ch.id);
             let count = if active && vs.conn == Conn::Connected { Some(vs.peers.len().to_string()) } else { None };
-            if kit::row(ui, ph::SPEAKER_HIGH, &ch.name, active, count.as_deref(), true).clicked() {
+            let connect = active || self.model.server(ch.server_id).is_none() || self.model.has_perm(ch.server_id, proto::perm::CONNECT);
+            let row = kit::row(ui, ph::SPEAKER_HIGH, &ch.name, active, count.as_deref(), connect);
+            let row = if connect { row } else { row.on_hover_text("Нет права подключаться") };
+            if row.clicked() && connect {
                 // уже в этом канале — просто вернуться к сцене (из чата)
                 if !(active && vs.conn == Conn::Connected) {
-                    self.voice.send(Cmd::Join(ch.clone()));
+                    self.join_voice(ch.clone());
                 }
                 self.view = View::Voice;
             }
             if active {
                 for p in &vs.peers {
-                    let r = member_row(ui, p, &self.people);
+                    let color = p.identity.parse::<i64>().ok().and_then(|uid| self.model.name_color(ch.server_id, uid));
+                    let r = member_row(ui, p, &self.people, color);
                     self.peer_row_click(&r, p);
                 }
             }
@@ -2652,7 +2760,9 @@ impl App {
                 }
                 let mic_off = vs.self_muted || vs.deafened;
                 let (icon, tip) = if mic_off { (ph::MICROPHONE_SLASH, "Включить микрофон") } else { (ph::MICROPHONE, "Выключить микрофон") };
-                if kit::icon_button(ui, icon, if mic_off { kit::IconState::Off } else { kit::IconState::Normal }, tip).clicked() {
+                let speak = !mic_off || VoiceRights::of(&self.model, vs.channel.as_ref()).speak;
+                let mic = ui.add_enabled_ui(speak, |ui| kit::icon_button(ui, icon, if mic_off { kit::IconState::Off } else { kit::IconState::Normal }, tip));
+                if mic.inner.on_disabled_hover_text("Нет права говорить").clicked() {
                     self.voice.send(Cmd::SetSelfMuted(!mic_off));
                 }
             });
@@ -2781,7 +2891,7 @@ impl App {
         }
         let here = vs.channel.as_ref().is_some_and(|c| c.id == ch.id) && vs.conn == Conn::Connected;
         if !here {
-            self.voice.send(Cmd::Join(ch));
+            self.join_voice(ch);
         }
         self.view = View::Voice;
     }
@@ -2959,7 +3069,7 @@ impl App {
                     let me = self.me.as_ref().map(|u| u.id).unwrap_or(0);
                     let in_call = vs.channel.as_ref().is_some_and(|c| crate::dms::is_dm(c) && c.id == id) && vs.conn != Conn::Idle;
                     if let Some(crate::dms::HeaderAct::Call) = crate::dms::header(ui, &self.people, &dm, self.friends.online(dm.user.id), me, in_call) {
-                        self.voice.send(Cmd::Join(crate::dms::call_channel(&dm)));
+                        self.join_voice(crate::dms::call_channel(&dm));
                     }
                     return;
                 }
@@ -3062,6 +3172,7 @@ impl App {
                 let key = ptt::key_name(self.settings.ptt_key);
                 let can_stream = in_room && vs.conn == Conn::Connected;
                 let streaming = vs.stream.is_some();
+                let rights = VoiceRights::of(&self.model, vs.channel.as_ref());
 
                 // ширина содержимого — чтобы капсула облегала кнопки
                 const GAP: f32 = 10.0;
@@ -3086,7 +3197,7 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(cap.shrink2(vec2(8.0, 8.0))), |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
-                        if kit::dock_icon(ui, mic_icon, mic_style, mic_tip).clicked() {
+                        if dock_icon_if(ui, rights.speak || !mic_off, mic_icon, mic_style, mic_tip, "Нет права говорить").clicked() {
                             self.voice.send(Cmd::SetSelfMuted(!mic_off));
                         }
                         if kit::dock_icon(ui, snd_icon, snd_style, snd_tip).clicked() {
@@ -3099,7 +3210,7 @@ impl App {
                             } else {
                                 (ph::VIDEO_CAMERA_SLASH, DockStyle::Normal, "Включить камеру")
                             };
-                            if kit::dock_icon(ui, icon, style, tip).clicked() {
+                            if dock_icon_if(ui, rights.camera || on, icon, style, tip, "Нет права включать камеру").clicked() {
                                 self.voice.send(Cmd::SetCamera { on: !on, device: self.settings.camera_device.clone() });
                             }
                         }
@@ -3122,7 +3233,7 @@ impl App {
                             if kit::dock_icon(ui, ph::SWAP, DockStyle::Normal, "Сменить окно или экран без остановки").clicked() {
                                 self.open_picker(vs);
                             }
-                        } else if can_stream && kit::dock_icon(ui, ph::MONITOR_ARROW_UP, DockStyle::Normal, "Показать окно или экран").clicked() {
+                        } else if can_stream && dock_icon_if(ui, rights.stream, ph::MONITOR_ARROW_UP, DockStyle::Normal, "Показать окно или экран", "Нет права показывать экран").clicked() {
                             self.open_picker(vs);
                         }
                         if vs.ptt_enabled {
@@ -3154,7 +3265,7 @@ impl App {
                     if kit::cat_state(ui, kit::Cat::Offline, "Связь пропала", &msg, retry)
                         && let Some(ch) = vs.channel.clone()
                     {
-                        self.voice.send(Cmd::Join(ch));
+                        self.join_voice(ch);
                     }
                 });
             }
@@ -5420,7 +5531,7 @@ impl eframe::App for App {
         }
         // групповой звонок создан — войти в него (из звонка 1 на 1 это же закрывает старый)
         if let Some(id) = self.groupcalls.poll() {
-            self.voice.send(Cmd::Join(crate::dms::group_channel(id)));
+            self.join_voice(crate::dms::group_channel(id));
             self.view = View::Voice;
         }
         if let Some(e) = self.dms.error.take() {
@@ -5436,7 +5547,7 @@ impl eframe::App for App {
         self.chat.set_gif_animate(self.settings.gif_animate);
         crate::frame::set_cat_asleep(self.friends.all_offline());
         self.channel_list.poll(&mut self.model);
-        self.server_settings.poll();
+        self.server_settings.poll(&mut self.model);
         let out = self.servers.poll(&mut self.model, &mut self.people);
         if out.unauthorized {
             self.logout();
@@ -5500,6 +5611,28 @@ impl eframe::App for App {
         }
         t::p().bg.to_normalized_gamma_f32()
     }
+}
+
+/// Демо-роли (MURMUR_DEMO): @everyone и четыре своих, две — отдельной группой.
+#[cfg(debug_assertions)]
+fn demo_roles() -> Vec<proto::Role> {
+    use proto::perm;
+    let role = |id: i64, name: &str, position: i32, permissions: u32, color: Option<u32>, hoist: bool| proto::Role {
+        id,
+        name: name.into(),
+        position,
+        permissions,
+        color,
+        hoist,
+        is_everyone: false,
+    };
+    vec![
+        proto::Role { id: 1, name: "@everyone".into(), position: 0, permissions: perm::EVERYONE_DEFAULT, is_everyone: true, ..Default::default() },
+        role(4, "Основатели", 4, perm::ALL & !perm::ADMINISTRATOR, Some(0xF59E0B), true),
+        role(3, "Модераторы", 3, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES | perm::MANAGE_ROLES, Some(0x14B8A6), true),
+        role(2, "Лаборанты", 2, perm::MANAGE_CHANNELS, Some(0x8B5CF6), false),
+        role(5, "Гости", 1, 0, None, false),
+    ]
 }
 
 /// Отладка вёрстки без сервера голоса: MURMUR_DEMO=1 (только debug-сборка).
@@ -5700,6 +5833,37 @@ fn chip(painter: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: C
     painter.galley(r.min + vec2(9.0, 5.0), galley, color);
 }
 
+/// Кнопка капсулы, которую гасит отсутствие права: неактивна, в подсказке — почему.
+fn dock_icon_if(ui: &mut Ui, allowed: bool, icon: &str, style: DockStyle, tip: &str, denied: &str) -> egui::Response {
+    ui.add_enabled_ui(allowed, |ui| kit::dock_icon(ui, icon, style, tip)).inner.on_disabled_hover_text(denied)
+}
+
+/// Права в голосовом канале сервера: говорить, камера, трансляция. В ЛС, группах и вне канала — всё можно.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VoiceRights {
+    speak: bool,
+    camera: bool,
+    stream: bool,
+}
+
+impl VoiceRights {
+    fn of(model: &crate::model::Model, ch: Option<&Channel>) -> Self {
+        use proto::perm;
+        match ch {
+            Some(c) if !crate::dms::is_dm(c) && model.server(c.server_id).is_some() => {
+                let has = |p| model.has_perm(c.server_id, p);
+                Self { speak: has(perm::SPEAK), camera: has(perm::CAMERA), stream: has(perm::STREAM) }
+            }
+            _ => Self { speak: true, camera: true, stream: true },
+        }
+    }
+
+    /// Что выключить самим (микрофон, камера, трансляция): включено, а права уже нет.
+    fn fixes(self, mic_on: bool, camera_on: bool, streaming: bool) -> (bool, bool, bool) {
+        (mic_on && !self.speak, camera_on && !self.camera, streaming && !self.stream)
+    }
+}
+
 /// Круглая кнопка поверх видео.
 fn overlay_button(ui: &Ui, center: Pos2, icon: &str, tip: &str, id: Id) -> egui::Response {
     let rect = Rect::from_center_size(center, vec2(36.0, 36.0));
@@ -5739,7 +5903,8 @@ fn peer_name(people: &People, p: &Peer) -> String {
 }
 
 /// Строка участника моего звонка в списке слева. ЛКМ — карточка профиля, ПКМ — громкость (решение владельца 22.11).
-pub(crate) fn member_row(ui: &mut Ui, p: &Peer, people: &People) -> egui::Response {
+/// `name_color` — цвет ника по роли на сервере (нет — серый, у говорящего — яркий).
+pub(crate) fn member_row(ui: &mut Ui, p: &Peer, people: &People, name_color: Option<Color32>) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
     if resp.hovered() {
@@ -5752,7 +5917,7 @@ pub(crate) fn member_row(ui: &mut Ui, p: &Peer, people: &People) -> egui::Respon
     let u = peer_user(people, p);
     // индикатор «Кольцо» (или анимации выключены) — обводка аватара; «Волна» — волна рядом с ником
     people.paint(painter, c, 11.0, &u, if phase.is_none() { amp * 0.7 } else { 0.0 }, false);
-    let color = if amp > 0.02 { t::p().text } else { t::p().text_muted };
+    let color = name_color.unwrap_or(if amp > 0.02 { t::p().text } else { t::p().text_muted });
     let mut x = rect.right() - 12.0;
     let mut icons_w = 0.0;
     if p.mic_muted {
@@ -6125,6 +6290,45 @@ fn login_waves(p: &egui::Painter, r: Rect) {
         }
         pts.push(pos2(r.right(), y));
         p.add(egui::Shape::line(pts, Stroke::new(2.0, t::p().accent.gamma_multiply(alpha))));
+    }
+}
+
+#[cfg(test)]
+mod rights_tests {
+    use super::VoiceRights;
+    use crate::model::Model;
+    use proto::{Channel, ChannelKind, Role, Server, perm};
+
+    fn voice(server_id: i64) -> Channel {
+        Channel { id: 7, name: "v".into(), kind: ChannelKind::Voice, server_id, category_id: None, position: 0, user_limit: None }
+    }
+
+    /// @everyone без SPEAK и STREAM; моя роль «Стример» даёт STREAM.
+    fn model(my_roles: Vec<i64>) -> Model {
+        let roles = vec![
+            Role { id: 1, name: "@everyone".into(), permissions: perm::CONNECT | perm::CAMERA, is_everyone: true, ..Default::default() },
+            Role { id: 2, name: "Стример".into(), position: 1, permissions: perm::STREAM, ..Default::default() },
+        ];
+        let mut m = Model::with_me(5);
+        m.set_servers(vec![Server { id: 1, name: "s".into(), owner_id: 9, roles, my_role_ids: my_roles, ..Default::default() }]);
+        m
+    }
+
+    #[test]
+    fn voice_rights_from_roles() {
+        let ch = voice(1);
+        assert_eq!(VoiceRights::of(&model(vec![]), Some(&ch)), VoiceRights { speak: false, camera: true, stream: false });
+        assert_eq!(VoiceRights::of(&model(vec![2]), Some(&ch)), VoiceRights { speak: false, camera: true, stream: true });
+        let all = VoiceRights { speak: true, camera: true, stream: true };
+        assert_eq!(VoiceRights::of(&model(vec![]), Some(&crate::dms::group_channel(3))), all, "групповой звонок — без ролей");
+        assert_eq!(VoiceRights::of(&model(vec![]), None), all);
+    }
+
+    #[test]
+    fn lost_rights_turn_things_off() {
+        let r = VoiceRights { speak: false, camera: true, stream: false };
+        assert_eq!(r.fixes(true, true, true), (true, false, true));
+        assert_eq!(r.fixes(false, true, false), (false, false, false), "уже выключено — ничего не шлём");
     }
 }
 

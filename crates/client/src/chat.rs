@@ -193,6 +193,13 @@ pub struct Chat {
     react_menu: Option<i64>,
     /// Можно удалять чужие сообщения в открытом канале (право MANAGE_MESSAGES; в ЛС — нет).
     manage_messages: bool,
+    /// Права в открытом канале: писать (SEND_MESSAGES) и прикреплять свои файлы (ATTACH_FILES); в ЛС — всегда.
+    can_send: bool,
+    can_attach: bool,
+    /// Цвета ников авторов на сервере (высшая роль с цветом); в ЛС — пусто.
+    name_colors: HashMap<i64, Color32>,
+    /// Канал сервера (не ЛС): ник без цветной роли рисуется нейтральным цветом, а не цветом аватара.
+    in_server: bool,
     /// Меню по ПКМ на сообщении: (сообщение, где открыть).
     msg_menu: Option<(i64, egui::Pos2)>,
     /// Окно «Удалить сообщение?»: (канал, сообщение, начало текста).
@@ -258,6 +265,10 @@ impl Chat {
             me_id: 0,
             react_menu: None,
             manage_messages: false,
+            can_send: true,
+            can_attach: true,
+            name_colors: HashMap::new(),
+            in_server: false,
             msg_menu: None,
             delete_confirm: None,
             att_secondary: false,
@@ -651,10 +662,7 @@ impl Chat {
             async move {
                 let mut attachments = Vec::with_capacity(files.len() + 1);
                 if let Some(url) = gif {
-                    let bytes = api.gif_media(&url).await?;
-                    let bad = |message: String| ApiError { code: "gif".into(), message, detail: String::new() };
-                    let p = tokio::task::spawn_blocking(move || prepare(bytes)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
-                    attachments.push(api.upload(p.bytes, &p.name, false).await?.id);
+                    attachments.push(api.gif_attach(&url).await?.id);
                 }
                 for (bytes, name, file) in files {
                     attachments.push(api.upload((*bytes).clone(), &name, file).await?.id);
@@ -701,6 +709,23 @@ impl Chat {
     /// Можно ли удалять чужие сообщения в канале, который сейчас рисуется (приложение ставит перед `ui`).
     pub fn set_manage_messages(&mut self, on: bool) {
         self.manage_messages = on;
+    }
+
+    /// Права и цвета ников в канале, который сейчас рисуется (приложение ставит перед `ui`).
+    pub fn set_access(&mut self, send: bool, attach: bool, name_colors: HashMap<i64, Color32>, in_server: bool) {
+        self.in_server = in_server;
+        self.can_send = send;
+        self.can_attach = attach;
+        self.name_colors = name_colors;
+    }
+
+    /// Свои файлы прикреплять можно (иначе — короткая подсказка внизу).
+    fn attach_allowed(&mut self) -> bool {
+        let ok = self.can_send && self.can_attach;
+        if !ok {
+            self.notice = Some((if self.can_send { "Нет права прикреплять файлы" } else { "Нет прав писать в этот канал" }.into(), self.ctx.input(|i| i.time)));
+        }
+        ok
     }
 
     fn delete_message(&self, channel: i64, mid: i64) {
@@ -1038,7 +1063,7 @@ impl Chat {
                 i.focused,
             )
         });
-        if !modal && !dropped.is_empty() {
+        if !modal && !dropped.is_empty() && self.attach_allowed() {
             self.attach_files(channel, dropped);
             ui.memory_mut(|m| m.request_focus(composer_id));
         }
@@ -1048,7 +1073,7 @@ impl Chat {
         self.paste_down = down;
         let focus = ui.memory(|m| m.focused());
         let ours = focus.is_none() || focus == Some(composer_id);
-        if edge && !text_paste && !modal && ours && self.lightbox.is_none() {
+        if edge && !text_paste && !modal && ours && self.lightbox.is_none() && self.attach_allowed() {
             self.paste_from_clipboard(channel);
             ui.memory_mut(|m| m.request_focus(composer_id));
         }
@@ -1250,7 +1275,8 @@ impl Chat {
                         ui.spacing_mut().interact_size.y = 18.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(RichText::new(author.shown_name()).font(t::semibold(15.0)).color(t::avatar_color(&author.name)));
+                            let color = nick_color(self.name_colors.get(&m.author.id).copied(), self.in_server, || t::avatar_color(&author.name));
+                            ui.label(RichText::new(author.shown_name()).font(t::semibold(15.0)).color(color));
                             ui.label(RichText::new(time_label(m.created_at, true)).size(12.0).color(t::p().text_muted));
                         });
                     });
@@ -1485,6 +1511,13 @@ impl Chat {
     }
 
     fn ui_composer(&mut self, ui: &mut Ui, ch: &Channel, id: Id) {
+        if !self.can_send {
+            self.sticker_menu = false;
+            self.emoji_menu = false;
+            self.gif_menu = false;
+            ui_composer_locked(ui);
+            return;
+        }
         let mut send = false;
         let mut pick = false;
         let sticker_open = self.sticker_menu;
@@ -1544,7 +1577,8 @@ impl Chat {
                 // horizontal, а не with_layout: тот занимает всю высоту панели, и поле не сжималось обратно (после картинок)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if kit::icon_button(ui, ph::PLUS_CIRCLE, kit::IconState::Normal, "Прикрепить файл (или Ctrl+V, перетаскивание)").clicked() {
+                    let attach = ui.add_enabled_ui(self.can_attach, |ui| kit::icon_button(ui, ph::PLUS_CIRCLE, kit::IconState::Normal, "Прикрепить файл (или Ctrl+V, перетаскивание)"));
+                    if attach.inner.on_disabled_hover_text("Нет права прикреплять файлы").clicked() {
                         pick = true;
                     }
                     let st = kit::icon_button(ui, ph::STICKER, if sticker_open { kit::IconState::Active } else { kit::IconState::Normal }, "Стикеры");
@@ -1805,8 +1839,9 @@ impl Chat {
         p.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(170));
         let card = Rect::from_center_size(r.center(), vec2(360.0, 150.0));
         p.rect(card, CornerRadius::same(14), t::p().surface_2, Stroke::new(2.0, t::p().accent), StrokeKind::Inside);
-        p.text(card.center() - vec2(0.0, 22.0), Align2::CENTER_CENTER, ph::IMAGE, t::font(36.0), t::p().accent);
-        p.text(card.center() + vec2(0.0, 26.0), Align2::CENTER_CENTER, "Отпустите, чтобы прикрепить", t::semibold(16.0), t::p().text);
+        let (icon, text) = if self.can_send && self.can_attach { (ph::IMAGE, "Отпустите, чтобы прикрепить") } else { (ph::PROHIBIT, "Нет права прикреплять файлы") };
+        p.text(card.center() - vec2(0.0, 22.0), Align2::CENTER_CENTER, icon, t::font(36.0), t::p().accent);
+        p.text(card.center() + vec2(0.0, 26.0), Align2::CENTER_CENTER, text, t::semibold(16.0), t::p().text);
     }
 
     fn ui_lightbox(&mut self, ui: &Ui) {
@@ -1890,6 +1925,22 @@ enum FeedAct {
 const STICKER: f32 = 120.0;
 /// Карточка файла (не картинки) в ленте.
 const FILE_CARD: egui::Vec2 = vec2(300.0, 60.0);
+
+/// Поле ввода без права писать: та же рамка, внутри — замок и «Нет прав писать в этот канал».
+fn ui_composer_locked(ui: &mut Ui) {
+    let p = t::p();
+    Frame::new()
+        .fill(p.surface_2)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(kit::R_CARD))
+        .inner_margin(Margin { left: 16, right: 8, top: 5, bottom: 5 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            let g = ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, ph::LOCK_SIMPLE, t::font(17.0), p.text_faint);
+            ui.painter().text(pos2(g.right() + 10.0, r.center().y), Align2::LEFT_CENTER, "Нет прав писать в этот канал", t::font(15.0), p.text_muted);
+        });
+}
 
 /// Что показать в окне «Удалить сообщение?».
 fn delete_preview(m: &Message) -> String {
@@ -2349,9 +2400,28 @@ fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { s.chars().take(max - 1).collect::<String>() + "…" }
 }
 
+/// Цвет ника автора: цвет роли; без неё на сервере — нейтральный текст (решение владельца 28.11), в ЛС — цвет аватара.
+fn nick_color(role: Option<Color32>, in_server: bool, avatar: impl FnOnce() -> Color32) -> Color32 {
+    match role {
+        Some(c) => c,
+        None if in_server => t::p().text,
+        None => avatar(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nick_color_neutral_on_server_without_role() {
+        let role = Color32::from_rgb(1, 2, 3);
+        let av = Color32::from_rgb(9, 9, 9);
+        assert_eq!(nick_color(Some(role), true, || av), role);
+        assert_eq!(nick_color(Some(role), false, || av), role);
+        assert_eq!(nick_color(None, true, || av), t::p().text, "сервер без цветной роли — нейтральный");
+        assert_eq!(nick_color(None, false, || av), av, "ЛС — цвет аватара");
+    }
 
     #[test]
     fn gif_slots_go_to_newest_visible() {

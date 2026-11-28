@@ -9,6 +9,10 @@ pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Ограничения, общие для клиента и сервера (клиент может проверять заранее).
 pub mod limits {
+    /// Ролей на одном сервере (с @everyone не считая).
+    pub const ROLES_MAX: usize = 50;
+    /// Имя роли, символов.
+    pub const ROLE_NAME_MAX: usize = 32;
     pub const NAME_MIN: usize = 2;
     pub const NAME_MAX: usize = 32;
     pub const PASSWORD_MIN: usize = 8;
@@ -89,10 +93,30 @@ pub mod perm {
     pub const MANAGE_SERVER: u32 = 64;
     /// Удалять чужие сообщения.
     pub const MANAGE_MESSAGES: u32 = 128;
-    pub const ALL: u32 = 255;
+    /// Все права, кроме удаления сервера и передачи владения (они только у владельца).
+    pub const ADMINISTRATOR: u32 = 256;
+    pub const SEND_MESSAGES: u32 = 512;
+    /// Свои картинки и файлы (GIF из поиска и стикеры — без этого права).
+    pub const ATTACH_FILES: u32 = 1024;
+    pub const ADD_REACTIONS: u32 = 2048;
+    /// Входить в голосовые каналы.
+    pub const CONNECT: u32 = 4096;
+    pub const SPEAK: u32 = 8192;
+    pub const CAMERA: u32 = 16384;
+    pub const STREAM: u32 = 32768;
+    pub const ALL: u32 = 0xFFFF;
+    /// Права @everyone по умолчанию.
+    pub const EVERYONE_DEFAULT: u32 =
+        INVITE | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | CONNECT | SPEAK | CAMERA | STREAM;
 
     pub fn has(perms: u32, p: u32) -> bool {
         perms & p == p
+    }
+
+    /// Итоговые права: OR прав @everyone и всех ролей человека; владелец или ADMINISTRATOR — все права.
+    pub fn effective(everyone: u32, roles: impl IntoIterator<Item = u32>, is_owner: bool) -> u32 {
+        let p = roles.into_iter().fold(everyone, |a, r| a | r);
+        if is_owner || has(p, ADMINISTRATOR) { ALL } else { p }
     }
 }
 
@@ -298,7 +322,7 @@ pub struct User {
 }
 
 /// Человек, каким его видят другие.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PublicUser {
     pub id: i64,
     /// Логин.
@@ -319,13 +343,22 @@ impl PublicUser {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Role {
     pub id: i64,
     pub name: String,
     /// Чем больше, тем выше (владелец 3, админ 2, модератор 1, участник 0).
     pub position: i32,
     pub permissions: u32,
+    /// Цвет имени (0xRRGGBB); None — без цвета.
+    #[serde(default)]
+    pub color: Option<u32>,
+    /// Показывать участников этой роли отдельной группой.
+    #[serde(default)]
+    pub hoist: bool,
+    /// Это служебная роль @everyone (у всех, нельзя удалить или двигать).
+    #[serde(default)]
+    pub is_everyone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -336,8 +369,11 @@ pub struct Server {
     pub icon: Option<String>,
     pub owner_id: i64,
     pub roles: Vec<Role>,
-    /// Моя роль на этом сервере.
+    /// Моя высшая роль на этом сервере (для старых клиентов).
     pub my_role_id: i64,
+    /// Все мои роли (без @everyone).
+    #[serde(default)]
+    pub my_role_ids: Vec<i64>,
     /// Описание (под баннером и в приглашении).
     #[serde(default)]
     pub description: Option<String>,
@@ -413,10 +449,14 @@ pub struct SummonRequest {
     pub user_id: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Member {
     pub user: PublicUser,
+    /// Высшая роль (для старых клиентов).
     pub role_id: i64,
+    /// Все роли человека (без @everyone).
+    #[serde(default)]
+    pub role_ids: Vec<i64>,
     #[serde(default)]
     pub online: bool,
     #[serde(default)]
@@ -483,6 +523,42 @@ pub struct SetRoleRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRoleRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRoleRequest {
+    // Не заданные поля не отправляются: иначе `color: null` снял бы цвет при каждой правке.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `Some(None)` — снять цвет.
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
+    pub color: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hoist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<u32>,
+}
+
+/// Порядок ролей сверху вниз (без @everyone).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolesOrderRequest {
+    pub role_ids: Vec<i64>,
+}
+
+/// Полный набор ролей человека (без @everyone).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetMemberRolesRequest {
+    pub role_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GifAttachRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BanRequest {
     pub user_id: i64,
     #[serde(default)]
@@ -491,10 +567,11 @@ pub struct BanRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateChannelRequest {
-    #[serde(default)]
+    // Не заданные поля не отправляются: иначе переименование сняло бы лимит (`user_limit: null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// `Some(None)` — снять лимит.
-    #[serde(default, with = "double_option")]
+    #[serde(default, with = "double_option", skip_serializing_if = "Option::is_none")]
     pub user_limit: Option<Option<u32>>,
 }
 
@@ -1130,15 +1207,45 @@ mod tests {
     }
 
     #[test]
+    fn effective_ors_roles() {
+        assert_eq!(perm::effective(perm::INVITE, [perm::KICK, perm::SPEAK], false), perm::INVITE | perm::KICK | perm::SPEAK);
+    }
+
+    #[test]
+    fn administrator_gives_all() {
+        assert_eq!(perm::effective(0, [perm::ADMINISTRATOR], false), perm::ALL);
+    }
+
+    #[test]
+    fn owner_gets_all() {
+        assert_eq!(perm::effective(0, [], true), perm::ALL);
+    }
+
+    #[test]
+    fn everyone_default_value() {
+        assert_eq!(perm::EVERYONE_DEFAULT, 65025);
+    }
+
+    #[test]
+    fn old_json_still_parses() {
+        let r: Role = serde_json::from_str(r#"{"id":1,"name":"a","position":0,"permissions":1}"#).unwrap();
+        assert_eq!((r.color, r.hoist, r.is_everyone), (None, false, false));
+        let s: Server = serde_json::from_str(r#"{"id":1,"name":"a","owner_id":2,"roles":[],"my_role_id":1}"#).unwrap();
+        assert!(s.my_role_ids.is_empty());
+        let m: Member = serde_json::from_str(r#"{"user":{"id":2,"name":"o"},"role_id":1}"#).unwrap();
+        assert!(m.role_ids.is_empty());
+    }
+
+    #[test]
     fn event_roundtrip() {
         let user = PublicUser { id: 2, name: "okabe".into(), display_name: Some("Окабэ".into()), avatar: None };
-        let role = Role { id: 1, name: "Участник".into(), position: 0, permissions: perm::INVITE };
-        let server = Server { id: 3, name: "Лаборатория".into(), icon: None, owner_id: 2, roles: vec![role.clone()], my_role_id: 1, description: None, banner: None, banner_image: None, color: None };
+        let role = Role { id: 1, name: "Участник".into(), position: 0, permissions: perm::INVITE, ..Default::default() };
+        let server = Server { id: 3, name: "Лаборатория".into(), icon: None, owner_id: 2, roles: vec![role.clone()], my_role_id: 1, my_role_ids: vec![1], description: None, banner: None, banner_image: None, color: None };
         let ch = Channel { id: 5, name: "General".into(), kind: ChannelKind::Voice, server_id: 3, category_id: Some(4), position: 1, user_limit: Some(5) };
         let layout = ChannelLayout { categories: vec![Category { id: 4, name: "Голос".into(), position: 0 }], channels: vec![ch] };
         roundtrip(ServerEvent::ServerUpserted { server }, "server_upserted");
         roundtrip(ServerEvent::ServerRemoved { server_id: 3 }, "server_removed");
-        roundtrip(ServerEvent::MemberUpserted { server_id: 3, member: Member { user: user.clone(), role_id: 1, online: false, activity: None } }, "member_upserted");
+        roundtrip(ServerEvent::MemberUpserted { server_id: 3, member: Member { user: user.clone(), role_id: 1, role_ids: vec![1], online: false, activity: None } }, "member_upserted");
         roundtrip(ServerEvent::MemberRemoved { server_id: 3, user_id: 2 }, "member_removed");
         roundtrip(ServerEvent::LayoutChanged { server_id: 3, layout }, "layout_changed");
         roundtrip(ServerEvent::Voice { server_id: 3, roster: VoiceRoster { channel_id: 5, user_ids: vec![2] } }, "voice");
@@ -1166,7 +1273,7 @@ mod tests {
     fn perm_has() {
         assert!(perm::has(perm::ALL, perm::BAN));
         assert!(!perm::has(perm::INVITE, perm::KICK));
-        assert_eq!(perm::ALL, 127);
+        assert_eq!(perm::ALL, 0xFFFF);
     }
 
     #[test]
@@ -1177,5 +1284,30 @@ mod tests {
         assert_eq!(u.shown_name(), "okabe");
         u.display_name = Some("Окабэ".into());
         assert_eq!(u.shown_name(), "Окабэ");
+    }
+    #[test]
+    fn update_role_request_omits_unset_fields() {
+        let req = UpdateRoleRequest { permissions: Some(5), ..Default::default() };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v, serde_json::json!({"permissions": 5}), "не заданные поля не уходят (иначе color: null снял бы цвет)");
+        let back: UpdateRoleRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back.color, None);
+        assert_eq!(back.permissions, Some(5));
+        let clear = UpdateRoleRequest { color: Some(None), ..Default::default() };
+        let v = serde_json::to_value(&clear).unwrap();
+        assert_eq!(v, serde_json::json!({"color": null}), "Some(None) — снять цвет");
+        assert_eq!(serde_json::from_value::<UpdateRoleRequest>(v).unwrap().color, Some(None));
+    }
+
+    #[test]
+    fn update_channel_request_omits_unset_limit() {
+        let req = UpdateChannelRequest { name: Some("a".into()), ..Default::default() };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v, serde_json::json!({"name": "a"}), "переименование не снимает лимит");
+        assert_eq!(serde_json::from_value::<UpdateChannelRequest>(v).unwrap().user_limit, None);
+        let clear = UpdateChannelRequest { user_limit: Some(None), ..Default::default() };
+        let v = serde_json::to_value(&clear).unwrap();
+        assert_eq!(v, serde_json::json!({"user_limit": null}));
+        assert_eq!(serde_json::from_value::<UpdateChannelRequest>(v).unwrap().user_limit, Some(None));
     }
 }

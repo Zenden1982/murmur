@@ -19,6 +19,7 @@ mod images;
 mod media;
 mod invites;
 mod profile;
+mod roles;
 mod servers;
 pub mod voice;
 mod extract;

@@ -13,7 +13,11 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
 };
-use livekit_api::{access_token::TokenVerifier, services::room::RoomClient, webhooks::WebhookReceiver};
+use livekit_api::{
+    access_token::TokenVerifier,
+    services::room::{RoomClient, UpdateParticipantOptions},
+    webhooks::WebhookReceiver,
+};
 use proto::{ServerEvent, VoiceRoster};
 
 use crate::{
@@ -33,6 +37,8 @@ pub trait Rooms: Send + Sync {
     fn list(&self) -> BoxFut<'_, anyhow::Result<RoomListing>>;
     /// Выкинуть участника из комнаты.
     fn remove<'a>(&'a self, room: &'a str, identity: &'a str) -> BoxFut<'a, anyhow::Result<()>>;
+    /// Заменить, что участнику можно публиковать (`sources_for`); пусто — только слушать.
+    fn set_sources<'a>(&'a self, room: &'a str, identity: &'a str, sources: &'a [&'static str]) -> BoxFut<'a, anyhow::Result<()>>;
 }
 
 /// Без LiveKit (по умолчанию до настройки): ничего не знает и никого не выкидывает.
@@ -45,6 +51,24 @@ impl Rooms for NoRooms {
     fn remove<'a>(&'a self, _room: &'a str, _identity: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    fn set_sources<'a>(&'a self, _room: &'a str, _identity: &'a str, _sources: &'a [&'static str]) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Что можно публиковать в голосе при этих правах (имена источников LiveKit).
+pub fn sources_for(perms: u32) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if proto::perm::has(perms, proto::perm::SPEAK) {
+        v.push("microphone");
+    }
+    if proto::perm::has(perms, proto::perm::CAMERA) {
+        v.push("camera");
+    }
+    if proto::perm::has(perms, proto::perm::STREAM) {
+        v.extend(["screen_share", "screen_share_audio"]);
+    }
+    v
 }
 
 /// Имя комнаты голосового канала.
@@ -200,6 +224,42 @@ pub async fn kick_from_server_voice(state: &AppState, server_id: i64, user_id: i
     }
 }
 
+/// Права человека на сервере поменялись: без CONNECT — выкинуть из голоса, иначе обновить, что он может
+/// публиковать. Ошибки LiveKit/БД — только в лог (изменение прав уже сохранено).
+pub async fn refresh_member(state: &AppState, server_id: i64, user_id: i64) {
+    let rooms = state.inner.presence.rooms_of(server_id, user_id);
+    if rooms.is_empty() {
+        return;
+    }
+    let perms = match crate::perm::member(&state.inner.db, server_id, user_id).await {
+        Ok(m) => m.perms,
+        Err(AppError::NotFound) => 0,
+        Err(e) => {
+            tracing::warn!(server_id, user_id, error = ?e, "не удалось пересчитать права в голосе");
+            return;
+        }
+    };
+    let id = user_id.to_string();
+    for room in rooms {
+        if !proto::perm::has(perms, proto::perm::CONNECT) {
+            remove_from_room(state, &room, user_id).await;
+            continue;
+        }
+        let sources = sources_for(perms);
+        if let Err(e) = state.inner.rooms.set_sources(&room, &id, &sources).await {
+            tracing::warn!(%room, user_id, error = ?e, "не удалось обновить права в голосе");
+        }
+    }
+}
+
+/// То же для всех, кто сейчас в голосе на сервере (поменялись права ролей).
+pub async fn refresh_server(state: &AppState, server_id: i64) {
+    let users: BTreeSet<i64> = state.inner.presence.of_server(server_id).into_iter().flat_map(|r| r.user_ids).collect();
+    for uid in users {
+        refresh_member(state, server_id, uid).await;
+    }
+}
+
 pub async fn remove_from_room(state: &AppState, room: &str, user_id: i64) {
     if let Err(e) = state.inner.rooms.remove(room, &user_id.to_string()).await {
         tracing::warn!(%room, user_id, error = ?e, "не удалось выкинуть из комнаты");
@@ -259,7 +319,7 @@ pub async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: St
 async fn may_be_in_room(state: &AppState, room: &str, user_id: i64) -> bool {
     if let Some((server_id, channel_id)) = parse_room(room) {
         return match crate::perm::channel_member(&state.inner.db, channel_id, user_id).await {
-            Ok((m, row)) => m.server_id == server_id && row.kind == "voice",
+            Ok((m, row)) => m.server_id == server_id && row.kind == "voice" && proto::perm::has(m.perms, proto::perm::CONNECT),
             Err(_) => false,
         };
     }
@@ -313,6 +373,31 @@ impl Rooms for LiveKitRooms {
     fn remove<'a>(&'a self, room: &'a str, identity: &'a str) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move { Ok(self.client.remove_participant(room, identity).await?) })
     }
+
+    fn set_sources<'a>(&'a self, room: &'a str, identity: &'a str, sources: &'a [&'static str]) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            use livekit_protocol::{ParticipantPermission, TrackSource};
+            let source = |s: &str| match s {
+                "microphone" => TrackSource::Microphone,
+                "camera" => TrackSource::Camera,
+                "screen_share" => TrackSource::ScreenShare,
+                "screen_share_audio" => TrackSource::ScreenShareAudio,
+                _ => TrackSource::Unknown,
+            };
+            // Разрешение заменяется целиком: всё, что есть в нашем токене (см. channels::join).
+            let permission = ParticipantPermission {
+                can_subscribe: true,
+                can_publish: !sources.is_empty(),
+                can_publish_data: true,
+                can_publish_sources: sources.iter().map(|s| source(s) as i32).collect(),
+                can_update_metadata: false,
+                ..Default::default()
+            };
+            let opts = UpdateParticipantOptions { permission: Some(permission), ..Default::default() };
+            self.client.update_participant(room, identity, opts).await?;
+            Ok(())
+        })
+    }
 }
 
 /// Сверка при старте и раз в минуту.
@@ -348,5 +433,16 @@ mod tests {
         assert_eq!(parse_room("srv-x-ch-7"), None);
         assert_eq!(parse_room("srv-3-ch-"), None);
         assert_eq!(room_name(3, 7), "srv-3-ch-7");
+    }
+
+    #[test]
+    fn sources_for_maps_bits() {
+        use proto::perm;
+        assert!(sources_for(0).is_empty());
+        assert!(sources_for(perm::CONNECT).is_empty());
+        assert_eq!(sources_for(perm::SPEAK), vec!["microphone"]);
+        assert_eq!(sources_for(perm::CAMERA), vec!["camera"]);
+        assert_eq!(sources_for(perm::STREAM), vec!["screen_share", "screen_share_audio"]);
+        assert_eq!(sources_for(perm::ALL), vec!["microphone", "camera", "screen_share", "screen_share_audio"]);
     }
 }

@@ -15,13 +15,13 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use proto::{GifItem, GifPage, limits};
+use proto::{Attachment, GifAttachRequest, GifItem, GifPage, limits};
 use serde::Deserialize;
 
 use crate::{
     AppState,
     error::{AppError, AppResult},
-    extract::AuthUser,
+    extract::{ApiJson, AuthUser},
     ratelimit::RateLimiter,
 };
 
@@ -50,6 +50,13 @@ pub struct Klipy {
 impl Klipy {
     pub fn new(key: &str) -> Self {
         Self::with_base(key, API_BASE)
+    }
+
+    /// Для тестов: положить файл в кеш, чтобы `media`/`attach` не ходили в сеть.
+    #[doc(hidden)]
+    pub fn seed_media(&self, url: &str, bytes: Bytes, content_type: &str) {
+        let mut c = self.media_cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.insert(url.to_string(), (Instant::now(), bytes, content_type.to_string()));
     }
 
     pub fn with_base(key: &str, base: &str) -> Self {
@@ -208,26 +215,40 @@ pub struct MediaQuery {
 /// `GET /gifs/media?u=` — файл с Klipy (превью, выбранная гифка) через наш сервер; небольшие файлы кешируются на 30 минут.
 pub async fn media(State(state): State<AppState>, user: AuthUser, Query(q): Query<MediaQuery>) -> AppResult<Response> {
     let k = klipy(&state)?;
-    media_url(&q.u).ok_or_else(|| AppError::Validation("адрес файла не принят".into()))?;
+    let (b, ct) = cached_media(k, &user, &q.u).await?;
+    Ok(media_response(b, &ct))
+}
+
+/// Файл с Klipy через кеш: промах — скачивание (с лимитом запросов на пользователя).
+async fn cached_media(k: &Klipy, user: &AuthUser, u: &str) -> AppResult<(Bytes, String)> {
+    media_url(u).ok_or_else(|| AppError::Validation("адрес файла не принят".into()))?;
     {
         let c = k.media_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, b, ct)) = c.get(&q.u)
+        if let Some((at, b, ct)) = c.get(u)
             && at.elapsed() < MEDIA_TTL
         {
-            return Ok(media_response(b.clone(), ct));
+            return Ok((b.clone(), ct.clone()));
         }
     }
     // лимит — только на промахи кеша: сетка из 24 превью не должна упираться в него
-    limit(k, &user)?;
-    let (b, ct) = fetch_media(k, &q.u, limits::IMAGE_MAX_BYTES).await?;
+    limit(k, user)?;
+    let (b, ct) = fetch_media(k, u, limits::IMAGE_MAX_BYTES).await?;
     if b.len() <= MEDIA_CACHE_MAX_BYTES {
         let mut c = k.media_cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.len() >= CACHE_MAX {
             c.clear();
         }
-        c.insert(q.u, (Instant::now(), b.clone(), ct.clone()));
+        c.insert(u.to_string(), (Instant::now(), b.clone(), ct.clone()));
     }
-    Ok(media_response(b, &ct))
+    Ok((b, ct))
+}
+
+/// `POST /gifs/attach` — гифка из поиска как неотправленное вложение (источник «gif»: ATTACH_FILES не нужен).
+pub async fn attach(State(state): State<AppState>, user: AuthUser, ApiJson(req): ApiJson<GifAttachRequest>) -> AppResult<(StatusCode, Json<Attachment>)> {
+    let k = klipy(&state)?;
+    let (b, ct) = cached_media(k, &user, &req.url).await?;
+    let name = if ct.contains("webp") { "gif.webp" } else { "gif.gif" };
+    crate::chat::save_upload(&state, &user, b, name, Some("gif")).await
 }
 
 fn media_response(b: Bytes, ct: &str) -> Response {

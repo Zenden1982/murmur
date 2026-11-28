@@ -1,6 +1,6 @@
 //! Список участников сервера справа (232 px) и карточка профиля (поповер ~300 px).
-//! Группы: сейчас «В СЕТИ — N» / «НЕ В СЕТИ — N»; модель — заголовок + список + необязательный цвет ника,
-//! чтобы позже над ними встали группы ролей («АДМИН — 1») без переделки.
+//! Группы: в сети — по hoist-ролям («АДМИН — 1», по высшей такой роли человека), остальные — «В СЕТИ — N»;
+//! все не в сети — «НЕ В СЕТИ — N». Ник — цветом высшей роли с цветом.
 
 use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
@@ -19,7 +19,7 @@ use crate::theme as t;
 pub const WIDTH: f32 = 232.0;
 const CARD_W: f32 = 300.0;
 
-/// Группа списка: заголовок и люди; цвет ника — для будущих ролей.
+/// Группа списка: заголовок и люди; цвет — у группы роли (цвет роли), иначе нет.
 pub struct Group {
     pub title: String,
     pub color: Option<Color32>,
@@ -29,13 +29,28 @@ pub struct Group {
 
 /// Группы участников сервера: в сети / не в сети (по имени).
 pub fn groups(model: &Model, people: &People, server: i64) -> Vec<Group> {
+    group_members(model, server, |m| people.resolve(m.user.clone()).shown_name().to_lowercase())
+}
+
+fn group_members(model: &Model, server: i64, name: impl Fn(&Member) -> String) -> Vec<Group> {
     let list = model.members.get(&server).cloned().unwrap_or_default();
     let me = model.me;
-    let name = |m: &Member| people.resolve(m.user.clone()).shown_name().to_lowercase();
     let (mut on, mut off): (Vec<Member>, Vec<Member>) = list.into_iter().partition(|m| m.online || Some(m.user.id) == me);
-    on.sort_by_key(name);
-    off.sort_by_key(name);
+    on.sort_by_key(&name);
+    off.sort_by_key(&name);
     let mut out = Vec::new();
+    // В сети — сначала по высшей hoist-роли человека (группы по позиции роли), остальные — «В сети».
+    let mut hoisted: Vec<&proto::Role> = model.server(server).map(|s| s.roles.iter().filter(|r| r.hoist && !r.is_everyone).collect()).unwrap_or_default();
+    hoisted.sort_by_key(|r| std::cmp::Reverse(r.position));
+    let top_hoist = |m: &Member| model.member_roles(server, m.user.id).into_iter().find(|r| r.hoist).map(|r| r.id);
+    for role in hoisted {
+        let (inside, rest): (Vec<Member>, Vec<Member>) = on.into_iter().partition(|m| top_hoist(m) == Some(role.id));
+        on = rest;
+        if !inside.is_empty() {
+            let color = role.color.map(t::rgb);
+            out.push(Group { title: format!("{} — {}", role.name.to_uppercase(), inside.len()), color, members: inside, dim: false });
+        }
+    }
     if !on.is_empty() {
         out.push(Group { title: format!("В СЕТИ — {}", on.len()), color: None, members: on, dim: false });
     }
@@ -135,7 +150,12 @@ impl Members {
                 crate::friends::status_dot(ui.painter(), av + vec2(11.5, 11.5), online, p.surface);
                 let x = rect.left() + 48.0;
                 let max_w = rect.right() - x - 6.0;
-                let name_c = g.color.unwrap_or(if g.dim { p.text_muted } else { p.text });
+                let name_c = match model.name_color(server, u.id).or(g.color) {
+                    Some(c) if g.dim => c.gamma_multiply(0.6),
+                    Some(c) => c,
+                    None if g.dim => p.text_muted,
+                    None => p.text,
+                };
                 let name = crate::banner::truncate_galley(ui.painter(), u.shown_name(), t::semibold(14.0), name_c, max_w);
                 let voice = if online { model.voice_of(u.id) } else { None };
                 let sub = sub_line(voice.map(|(_, c)| c), m.activity.as_ref(), online);
@@ -217,16 +237,9 @@ impl Members {
                                 crate::profile_card::about(ui, pr.about.as_deref());
                             }
                         }
-                        // роль на сервере
-                        if let Some(s) = server.and_then(|s| model.server(s))
-                            && let Some(m) = model.member(s.id, uid)
-                            && let Some(role) = s.roles.iter().find(|r| r.id == m.role_id)
-                        {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("РОЛИ").font(t::bold(11.5)).color(p.text_muted));
-                            egui::Frame::new().fill(p.surface_3).corner_radius(CornerRadius::same(kit::R_PILL)).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
-                                ui.label(RichText::new(&role.name).size(12.5).color(p.text));
-                            });
+                        // роли на сервере
+                        if let Some(s) = server {
+                            crate::profile_card::roles(ui, &model.member_roles(s, uid));
                         }
                         // в голосе
                         if online && let Some((s, c)) = model.voice_of(uid) {
@@ -234,7 +247,7 @@ impl Members {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{}  в голосе · {} · {}", ph::SPEAKER_HIGH, c.name, s.name)).size(12.5).color(p.text_muted));
                             });
-                            if my_voice != Some(c.id) && uid != me && kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", CARD_W - 32.0, true).clicked() {
+                            if my_voice != Some(c.id) && uid != me && model.has_perm(c.server_id, proto::perm::CONNECT) && kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", CARD_W - 32.0, true).clicked() {
                                 act = Some(Act::Join(c.clone()));
                             }
                         }
@@ -289,6 +302,62 @@ mod tests {
 
     fn ch(name: &str) -> Channel {
         Channel { id: 1, name: name.into(), kind: proto::ChannelKind::Voice, server_id: 1, category_id: None, position: 0, user_limit: None }
+    }
+
+    fn role(id: i64, name: &str, position: i32, color: Option<u32>, hoist: bool) -> proto::Role {
+        proto::Role { id, name: name.into(), position, color, hoist, ..Default::default() }
+    }
+
+    fn member(id: i64, name: &str, role_ids: Vec<i64>, online: bool) -> Member {
+        let user = proto::PublicUser { id, name: name.into(), display_name: None, avatar: None };
+        Member { user, role_id: role_ids.first().copied().unwrap_or(1), role_ids, online, activity: None }
+    }
+
+    /// Сервер: две hoist-роли (Основатели выше Модераторов), обычная цветная, @everyone.
+    fn model(members: Vec<Member>) -> Model {
+        let roles = vec![
+            proto::Role { id: 1, name: "@everyone".into(), is_everyone: true, ..Default::default() },
+            role(4, "Основатели", 4, Some(0xF59E0B), true),
+            role(3, "Модераторы", 3, Some(0x14B8A6), true),
+            role(2, "Лаборанты", 2, Some(0x8B5CF6), false),
+        ];
+        let mut m = Model::with_me(100);
+        m.set_servers(vec![proto::Server { id: 1, name: "s".into(), owner_id: 100, roles, ..Default::default() }]);
+        m.set_members(1, members);
+        m
+    }
+
+    fn shape(g: &[Group]) -> Vec<(String, Vec<i64>)> {
+        g.iter().map(|g| (g.title.clone(), g.members.iter().map(|m| m.user.id).collect())).collect()
+    }
+
+    #[test]
+    fn groups_by_hoisted_roles() {
+        let m = model(vec![
+            member(5, "eve", vec![2], true),         // обычная роль — «в сети»
+            member(3, "carl", vec![3], true),        // модератор
+            member(2, "bob", vec![3, 4], true),      // обе hoist — по высшей (Основатели)
+            member(4, "dan", vec![], true),          // только @everyone
+            member(1, "alice", vec![4], true),       // основатель
+            member(6, "fred", vec![4], false),       // не в сети — в «не в сети»
+        ]);
+        let g = group_members(&m, 1, |mb| mb.user.name.clone());
+        assert_eq!(shape(&g), vec![
+            ("ОСНОВАТЕЛИ — 2".to_string(), vec![1, 2]),
+            ("МОДЕРАТОРЫ — 1".to_string(), vec![3]),
+            ("В СЕТИ — 2".to_string(), vec![4, 5]),
+            ("НЕ В СЕТИ — 1".to_string(), vec![6]),
+        ]);
+        assert_eq!(g[0].color, Some(Color32::from_rgb(0xF5, 0x9E, 0x0B)), "цвет группы — цвет роли");
+        assert_eq!(g[2].color, None);
+        assert!(g[3].dim && !g[0].dim);
+    }
+
+    #[test]
+    fn offline_never_in_role_group() {
+        let m = model(vec![member(1, "alice", vec![4], false), member(2, "bob", vec![3], false)]);
+        let g = group_members(&m, 1, |mb| mb.user.name.clone());
+        assert_eq!(shape(&g), vec![("НЕ В СЕТИ — 2".to_string(), vec![1, 2])]);
     }
 
     #[test]
