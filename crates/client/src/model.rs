@@ -315,6 +315,16 @@ impl Model {
         !r.is_everyone && self.has_perm(server, proto::perm::MANAGE_ROLES) && r.position < self.my_position(server)
     }
 
+    /// Роли, которые я могу выдавать и снимать (по позиции и MANAGE_ROLES); добавлять — только без битов,
+    /// которых нет у меня (владельцу и ADMINISTRATOR — любые), как проверяет сервер. По убыванию позиции.
+    pub fn grantable_roles(&self, server: i64) -> Vec<&Role> {
+        let mine = self.my_perms(server);
+        let Some(s) = self.server(server) else { return Vec::new() };
+        let mut out: Vec<&Role> = s.roles.iter().filter(|r| self.can_assign(server, r.id) && (mine == proto::perm::ALL || r.permissions & !mine == 0)).collect();
+        out.sort_by_key(|r| std::cmp::Reverse(r.position));
+        out
+    }
+
     /// Править роль: то же, что выдавать; @everyone — любому с MANAGE_ROLES и хоть одной ролью (или владельцу).
     pub fn can_edit_role(&self, server: i64, role: i64) -> bool {
         let Some(r) = self.server(server).and_then(|s| s.roles.iter().find(|r| r.id == role)) else { return false };
@@ -562,6 +572,18 @@ mod tests {
         assert_eq!(m.my_perms(1), perm::ALL);
         assert!(m.has_perm(1, perm::MANAGE_CHANNELS));
         assert!(m.can_toggle_bit(1, perm::BAN));
+    }
+
+    #[test]
+    fn grantable_roles_below_me_without_foreign_bits() {
+        // модератор: ниже себя, только роли без чужих битов (у «Участника» — INVITE, он есть через @everyone)
+        let m = me_with(vec![12], false);
+        assert_eq!(m.grantable_roles(1).iter().map(|r| r.id).collect::<Vec<_>>(), vec![13]);
+        let mut m = me_with(vec![12], false);
+        m.servers[0].roles[3].permissions |= perm::MANAGE_SERVER;
+        assert!(m.grantable_roles(1).is_empty(), "роль с битом, которого у меня нет, не выдаётся");
+        // владелец — все, кроме @everyone, по убыванию позиции
+        assert_eq!(me_with(vec![], true).grantable_roles(1).iter().map(|r| r.id).collect::<Vec<_>>(), vec![11, 12, 13]);
     }
 
     #[test]

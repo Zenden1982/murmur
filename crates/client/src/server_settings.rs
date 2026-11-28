@@ -30,21 +30,7 @@ pub fn member_actions(model: &Model, server: i64, user: i64) -> MemberActions {
     }
     let has = |p| model.has_perm(server, p);
     // Как на сервере: выдавать можно только роли без битов, которых нет у меня (владельцу и ADMINISTRATOR — любые).
-    let mine = model.my_perms(server);
-    let roles = if has(perm::MANAGE_ROLES) {
-        model
-            .server(server)
-            .map(|s| {
-                s.roles
-                    .iter()
-                    .filter(|r| model.can_assign(server, r.id) && (mine == perm::ALL || r.permissions & !mine == 0))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let roles = if has(perm::MANAGE_ROLES) { model.grantable_roles(server).into_iter().cloned().collect() } else { Vec::new() };
     MemberActions { roles, disconnect: has(perm::DISCONNECT), kick: has(perm::KICK), ban: has(perm::BAN) }
 }
 

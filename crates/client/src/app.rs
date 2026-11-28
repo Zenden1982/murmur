@@ -2399,7 +2399,7 @@ impl App {
                 self.view = View::Voice;
             }
             Some(channels_ui::Pick::Text(id)) => self.view = View::Text(id),
-            Some(channels_ui::Pick::Profile(uid, at)) => self.members.open_card(uid, at, None),
+            Some(channels_ui::Pick::Profile(uid, at)) => self.members.open_card(uid, at, self.model.active),
             Some(channels_ui::Pick::PeerVolume(identity, at)) => {
                 if let Some(p) = vs.peers.iter().find(|p| p.identity == identity).cloned() {
                     self.open_popup(&p, at);
@@ -2446,7 +2446,7 @@ impl App {
                 for p in &vs.peers {
                     let color = p.identity.parse::<i64>().ok().and_then(|uid| self.model.name_color(ch.server_id, uid));
                     let r = member_row(ui, p, &self.people, color);
-                    self.peer_row_click(&r, p);
+                    self.peer_row_click(&r, p, Some(ch.server_id));
                 }
             }
         }
@@ -3391,7 +3391,9 @@ impl App {
                 if resp.clicked()
                     && let Ok(uid) = p.identity.parse::<i64>()
                 {
-                    self.members.open_card(uid, at, None);
+                    // роли в карточке — с сервера этого голосового канала (в ЛС-звонке — без ролей)
+                    let server = vs.channel.as_ref().filter(|c| !crate::dms::is_dm(c)).map(|c| c.server_id);
+                    self.members.open_card(uid, at, server);
                 } else if resp.secondary_clicked() && !p.is_local {
                     self.open_popup(p, at);
                 }
@@ -3402,12 +3404,12 @@ impl App {
     }
 
     /// ЛКМ по строке участника — карточка, ПКМ — громкость.
-    fn peer_row_click(&mut self, r: &egui::Response, p: &Peer) {
+    fn peer_row_click(&mut self, r: &egui::Response, p: &Peer, server: Option<i64>) {
         let at = r.interact_pointer_pos().unwrap_or(r.rect.center());
         if r.clicked()
             && let Ok(uid) = p.identity.parse::<i64>()
         {
-            self.members.open_card(uid, at, None);
+            self.members.open_card(uid, at, server);
         } else if r.secondary_clicked() && !p.is_local {
             self.open_popup(p, at);
         }
@@ -5524,7 +5526,7 @@ impl eframe::App for App {
             self.settings.friends_offline_open = !self.settings.friends_offline_open;
             self.settings.save();
         }
-        self.members.poll();
+        self.members.poll(&mut self.model);
         self.sync_activity();
         if let Some(id) = self.dms.poll(&mut self.unread, &mut self.people) {
             self.view = View::Dm(id);

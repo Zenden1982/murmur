@@ -69,6 +69,8 @@ pub enum Act {
 
 enum Ev {
     Profile(i64, Result<UserProfile, String>),
+    /// Ответ на выдачу/снятие роли из карточки.
+    Roles(i64, Result<Member, String>),
 }
 
 /// Открытая карточка: чей профиль, где, с какого сервера открыта (роль и баннер).
@@ -77,6 +79,10 @@ struct Card {
     pos: Pos2,
     server: Option<i64>,
     opened: std::time::Instant,
+    /// Открыт список «+» (выдать роль).
+    roles_list: bool,
+    roles_busy: bool,
+    roles_error: Option<String>,
 }
 
 pub struct Members {
@@ -104,10 +110,49 @@ impl Members {
         self.card = None;
     }
 
-    pub fn poll(&mut self) {
-        while let Ok(Ev::Profile(id, res)) = self.rx.try_recv() {
-            self.profiles.insert(id, res);
+    pub fn poll(&mut self, model: &mut Model) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Ev::Profile(id, res) => {
+                    self.profiles.insert(id, res);
+                }
+                Ev::Roles(server, res) => {
+                    let card = self.card.as_mut().filter(|c| c.server == Some(server));
+                    match res {
+                        Ok(member) => {
+                            if let Some(c) = card
+                                && c.user == member.user.id
+                            {
+                                c.roles_busy = false;
+                                c.roles_error = None;
+                            }
+                            model.apply(&proto::ServerEvent::MemberUpserted { server_id: server, member });
+                        }
+                        Err(e) => {
+                            if let Some(c) = card {
+                                c.roles_busy = false;
+                                c.roles_error = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// Выдать/снять роль из карточки: шлём весь новый список ролей человека.
+    fn set_roles(&mut self, server: i64, user: i64, role_ids: Vec<i64>) {
+        if let Some(c) = self.card.as_mut() {
+            c.roles_busy = true;
+            c.roles_error = None;
+            c.roles_list = false;
+        }
+        let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let res = api.set_member_roles(server, user, role_ids).await.map_err(|e| e.message);
+            let _ = tx.send(Ev::Roles(server, res));
+            ctx.request_repaint();
+        });
     }
 
     /// Профиль изменился (событие) — при следующем открытии перечитать.
@@ -117,7 +162,9 @@ impl Members {
 
     /// Открыть карточку профиля у точки.
     pub fn open_card(&mut self, user: i64, pos: Pos2, server: Option<i64>) {
-        self.card = Some(Card { user, pos, server, opened: std::time::Instant::now() });
+        // MURMUR_CARD_ROLES_LIST=1 — сразу открыть список «+» (проверка вида)
+        let roles_list = cfg!(debug_assertions) && std::env::var("MURMUR_CARD_ROLES_LIST").is_ok();
+        self.card = Some(Card { user, pos, server, opened: std::time::Instant::now(), roles_list, roles_busy: false, roles_error: None });
         let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
             let res = api.user_profile(user).await.map_err(|e| e.message);
@@ -188,6 +235,8 @@ impl Members {
     pub fn card_ui(&mut self, ctx: &egui::Context, model: &Model, people: &People, my_voice: Option<i64>, me: i64, is_friend: &dyn Fn(i64) -> bool) -> Option<Act> {
         let card = self.card.as_ref()?;
         let (uid, server, opened) = (card.user, card.server, card.opened);
+        let (roles_list, roles_busy, roles_error) = (card.roles_list, card.roles_busy, card.roles_error.clone());
+        let mut role_click = None;
         let screen = ctx.content_rect();
         let pos = pos2(card.pos.x.clamp(screen.left() + 8.0, screen.right() - CARD_W - 8.0), card.pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 420.0).max(screen.top() + 8.0)));
         let mut act = None;
@@ -239,7 +288,22 @@ impl Members {
                         }
                         // роли на сервере
                         if let Some(s) = server {
-                            crate::profile_card::roles(ui, &model.member_roles(s, uid));
+                            let held = model.member_roles(s, uid);
+                            // править роли: MANAGE_ROLES и человек ниже меня (себе — тоже можно, как на сервере)
+                            let can = model.has_perm(s, proto::perm::MANAGE_ROLES) && (uid == me || model.can_act_on(s, uid));
+                            let grantable = if can { model.grantable_roles(s) } else { Vec::new() };
+                            let addable: Vec<&proto::Role> = grantable.iter().copied().filter(|r| !held.iter().any(|h| h.id == r.id)).collect();
+                            let removable = |rid: i64| can && model.can_assign(s, rid);
+                            let edit = can.then(|| crate::profile_card::RolesEdit {
+                                addable: &addable,
+                                removable: &removable,
+                                list_open: roles_list,
+                                busy: roles_busy,
+                                error: roles_error.as_deref(),
+                            });
+                            if let Some(c) = crate::profile_card::roles(ui, &held, edit) {
+                                role_click = Some((s, c, held.iter().map(|r| r.id).collect::<Vec<i64>>()));
+                            }
                         }
                         // в голосе
                         if online && let Some((s, c)) = model.voice_of(uid) {
@@ -266,6 +330,18 @@ impl Members {
                 });
         });
         let outside = ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && opened.elapsed().as_millis() > 150;
+        if let Some((s, c, ids)) = role_click {
+            use crate::profile_card::RoleClick;
+            match c {
+                RoleClick::ToggleList => {
+                    if let Some(card) = self.card.as_mut() {
+                        card.roles_list = !card.roles_list;
+                    }
+                }
+                RoleClick::Add(rid) => self.set_roles(s, uid, ids.into_iter().chain([rid]).collect()),
+                RoleClick::Remove(rid) => self.set_roles(s, uid, ids.into_iter().filter(|&r| r != rid).collect()),
+            }
+        }
         if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || act.is_some() {
             self.card = None;
         }
