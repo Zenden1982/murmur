@@ -2,7 +2,7 @@
 //! Источник — `GET /unread` при входе и переподключении, дальше — события `message_created` / `read_state`.
 //! Чистая модель (без UI и сети): что прочитано здесь, забирает приложение (`take_to_send`) и шлёт на сервер.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use proto::{Message, UnreadChannel};
 
@@ -22,13 +22,18 @@ pub struct Unread {
 }
 
 impl Unread {
-    /// Ответ `GET /unread` — всё заново.
-    pub fn set(&mut self, list: Vec<UnreadChannel>) {
-        self.map = list
-            .into_iter()
-            .filter(|u| u.count > 0)
-            .map(|u| (u.channel_id, Entry { server: u.server_id, count: u.count, last: u.last_message_id }))
-            .collect();
+    /// Ответ `GET /unread` — всё заново, кроме каналов `keep` (без права читать историю): сервер про них не сообщает,
+    /// их счётчики — только по сообщениям из событий.
+    pub fn set(&mut self, list: Vec<UnreadChannel>, keep: &HashSet<i64>) {
+        self.map.retain(|ch, _| keep.contains(ch));
+        let list = list.into_iter().filter(|u| u.count > 0 && !keep.contains(&u.channel_id));
+        self.map.extend(list.map(|u| (u.channel_id, Entry { server: u.server_id, count: u.count, last: u.last_message_id })));
+    }
+
+    /// Канал пропал или его история закрыта: забыть счётчик и неотправленную отметку.
+    pub fn forget(&mut self, channel: i64) {
+        self.map.remove(&channel);
+        self.to_send.remove(&channel);
     }
 
     /// Новое сообщение. Своё — канал прочитан (сервер это уже знает).
@@ -106,7 +111,7 @@ mod tests {
     #[test]
     fn counts_and_reads() {
         let mut u = Unread::default();
-        u.set(vec![UnreadChannel { channel_id: 5, server_id: Some(1), count: 2, last_message_id: 10 }]);
+        u.set(vec![UnreadChannel { channel_id: 5, server_id: Some(1), count: 2, last_message_id: 10 }], &HashSet::new());
         assert!(u.server_has(1));
         u.on_message(&msg(11, 5, 2), Some(1), Some(1));
         assert_eq!(u.count(5), 3);
@@ -136,5 +141,31 @@ mod tests {
     fn badge() {
         assert_eq!(badge_text(7), "7");
         assert_eq!(badge_text(100), "99+");
+    }
+
+    #[test]
+    fn unread_set_keeps_live_only() {
+        let server = |channel_id, count| UnreadChannel { channel_id, server_id: Some(1), count, last_message_id: 10 };
+        let mut u = Unread::default();
+        u.on_message(&msg(11, 5, 2), Some(1), Some(1));
+        u.on_message(&msg(12, 6, 2), Some(1), Some(1));
+        // 5 и 7 — без истории; в ответе про них может быть только устаревшее
+        u.set(vec![server(5, 9), server(7, 3), server(8, 2)], &HashSet::from([5, 7]));
+        assert_eq!(u.count(5), 1, "счётчик канала без истории остался своим");
+        assert_eq!(u.count(6), 0, "обычный канал — по ответу сервера");
+        assert_eq!(u.count(7), 0);
+        assert_eq!(u.count(8), 2);
+    }
+
+    #[test]
+    fn forget_drops_count_and_pending_read() {
+        let mut u = Unread::default();
+        u.on_message(&msg(11, 5, 2), Some(1), Some(1));
+        u.mark_read(5);
+        u.on_message(&msg(12, 5, 2), Some(1), Some(1));
+        u.forget(5);
+        assert_eq!(u.count(5), 0);
+        assert!(!u.server_has(1));
+        assert!(u.take_to_send().is_empty());
     }
 }

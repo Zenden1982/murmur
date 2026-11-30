@@ -24,7 +24,8 @@ use crate::layers::{self, AutoLayer, Layer, Quality};
 use crate::sounds::{self, Sound};
 use crate::stream::{self, CaptureEvent, Preset};
 use crate::video::VideoHub;
-use crate::remote::engine::{Outgoing, RcEngine, RcGuestView, RcHostView, RcPointerView};
+use crate::remote::draw::DrawView;
+use crate::remote::engine::{DrawAct, Outgoing, RcEngine, RcGuestView, RcHostView, RcPointerView};
 use crate::remote::hooks::HookEvent;
 use crate::remote::proto::{InputEv, Level};
 
@@ -134,6 +135,10 @@ pub enum Cmd {
     RcRespond { identity: String, grant: Option<Level> },
     /// Стример: «Забрать» — весь доступ к своей трансляции.
     RcRevokeAll,
+    /// Зритель: рисование поверх трансляции.
+    RcDraw { identity: String, act: DrawAct },
+    /// Стример: стереть все рисунки.
+    RcHostClearDrawings,
     /// Зритель: взять управление / вернуть указку.
     RcTake { identity: String, on: bool },
     /// Зритель: указка над трансляцией (0..1).
@@ -221,6 +226,8 @@ pub struct VoiceState {
     pub rc_guest: HashMap<String, RcGuestView>,
     /// Указки зрителей поверх чужих трансляций (стример → указки).
     pub rc_pointers: HashMap<String, Vec<RcPointerView>>,
+    /// Рисунки поверх чужих трансляций, включая свои (стример → линии).
+    pub rc_draw: HashMap<String, DrawView>,
     /// Уведомление об управлении («Друг отказал», «кликни в окно»).
     pub rc_notice: Option<String>,
     /// Своя камера включена.
@@ -300,6 +307,7 @@ impl Default for VoiceState {
             rc_host: RcHostView::default(),
             rc_guest: HashMap::new(),
             rc_pointers: HashMap::new(),
+            rc_draw: HashMap::new(),
             rc_notice: None,
             camera_on: false,
             camera_notice: None,
@@ -951,6 +959,16 @@ impl Engine {
             }
             Cmd::RcRevokeAll => {
                 let o = self.rc.revoke_all(&self.viewers);
+                self.rc_out(o);
+            }
+            Cmd::RcDraw { identity, act } => {
+                let me = self.my_identity();
+                let o = self.rc.draw(&identity, &me, act);
+                self.rc_out(o);
+            }
+            Cmd::RcHostClearDrawings => {
+                let me = self.my_identity();
+                let o = self.rc.host_clear_drawings(&me);
                 self.rc_out(o);
             }
             Cmd::RcTake { identity, on } => {
@@ -1899,6 +1917,10 @@ impl Engine {
 
     async fn stop_stream_quiet(&mut self) {
         let Some(mut st) = self.stream.take() else { return };
+        // до ожиданий: снятие дорожек может занять секунды, а рисунки должны исчезнуть сразу
+        let me = self.my_identity();
+        let o = self.rc.stream_stopping(&me);
+        self.rc_out(o);
         if let Some(c) = st.capture.take() {
             tokio::task::block_in_place(|| c.stop_bounded());
         }
@@ -2322,7 +2344,9 @@ impl Engine {
             return;
         }
         log::info!("трансляция {identity}: {}", if on { "смотрим" } else { "не смотрим" });
-        if !on {
+        if on {
+            self.rc.start_watching(identity);
+        } else {
             let o = self.rc.stop_watching(identity);
             self.rc_out(o);
             self.stop_receiver(identity);
@@ -2375,11 +2399,12 @@ impl Engine {
 
     fn publish_rc(&self) {
         let (host, guest, ptrs) = (self.rc.host_view(), self.rc.guest_views(), self.rc.pointer_views());
+        let draw = self.rc.draw_views();
         let notice = self.rc.notice.as_ref().map(|(t, _)| t.clone());
         let (changed, new_ask) = {
             let s = self.state.lock().unwrap();
             (
-                s.rc_host != host || s.rc_guest != guest || s.rc_pointers != ptrs || s.rc_notice != notice,
+                s.rc_host != host || s.rc_guest != guest || s.rc_pointers != ptrs || s.rc_draw != draw || s.rc_notice != notice,
                 host.pending.len() > s.rc_host.pending.len(),
             )
         };
@@ -2391,6 +2416,7 @@ impl Engine {
                 s.rc_host = host;
                 s.rc_guest = guest;
                 s.rc_pointers = ptrs;
+                s.rc_draw = draw;
                 s.rc_notice = notice;
             });
         }
@@ -2408,6 +2434,8 @@ impl Engine {
     /// Выход из канала / другой канал: ничего не смотрим.
     fn forget_watching(&mut self) {
         self.stop_receivers();
+        self.rc.forget_watching();
+        self.publish_rc();
         self.watching.clear();
         self.views.clear();
         self.auto.clear();

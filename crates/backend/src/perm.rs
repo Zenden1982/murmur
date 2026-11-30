@@ -1,9 +1,14 @@
 //! Права на сервере: кто ты на этом сервере и что тебе можно (proto::perm, иерархия ролей).
+//! Права в канале — `channel_member` (расчёт — access.rs).
 
 use proto::perm;
 use sqlx::{SqliteConnection, SqlitePool};
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    access::{Access, Object},
+    db::ChannelRow,
+    error::{AppError, AppResult},
+};
 
 /// Участник сервера: его роли и итоговые права.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,12 +21,26 @@ pub struct MemberCtx {
     pub top_role_id: i64,
     /// Позиция в иерархии: высшая из его ролей; 0 — только @everyone; у владельца — `i32::MAX`.
     pub position: i32,
-    /// Итоговые права (`perm::effective`).
+    /// Итоговые права: на сервере (`perm::effective`), а из `channel_member` — в канале.
     pub perms: u32,
     pub is_owner: bool,
 }
 
 impl MemberCtx {
+    /// `everyone` — (id, права) роли @everyone; `roles` — (id, позиция, права) остальных ролей по убыванию позиции.
+    pub(crate) fn new(server_id: i64, user_id: i64, is_owner: bool, everyone: (i64, u32), roles: &[(i64, i32, u32)]) -> Self {
+        let top = roles.first().map(|&(id, pos, _)| (id, pos)).unwrap_or((everyone.0, 0));
+        Self {
+            server_id,
+            user_id,
+            role_ids: roles.iter().map(|r| r.0).collect(),
+            top_role_id: top.0,
+            position: if is_owner { i32::MAX } else { top.1 },
+            perms: perm::effective(everyone.1, roles.iter().map(|r| r.2), is_owner),
+            is_owner,
+        }
+    }
+
     pub fn require(&self, p: u32) -> AppResult<()> {
         if perm::has(self.perms, p) { Ok(()) } else { Err(AppError::Forbidden) }
     }
@@ -49,8 +68,18 @@ impl MemberCtx {
     }
 }
 
-/// Кто ты на сервере. Не участник — NotFound (не раскрываем, что сервер есть).
+/// Маска прав из базы. Испорченная (не u32) — ошибка: приведение `as u32` превратило бы -1 во все права.
+pub(crate) fn mask(v: i64, of: impl std::fmt::Debug) -> AppResult<u32> {
+    u32::try_from(v).map_err(|_| AppError::Internal(anyhow::anyhow!("неверная маска прав: {of:?}")))
+}
+
+/// Кто ты на сервере (права — сервера). Не участник — NotFound (не раскрываем, что сервер есть).
 pub async fn member(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResult<MemberCtx> {
+    member_in(&mut *db.acquire().await?, server_id, user_id).await
+}
+
+/// То же через `conn` — например, внутри открытой транзакции.
+pub async fn member_in(conn: &mut SqliteConnection, server_id: i64, user_id: i64) -> AppResult<MemberCtx> {
     let row: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT s.owner_id, e.id, e.permissions
          FROM server_members m
@@ -60,7 +89,7 @@ pub async fn member(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResult<
     )
     .bind(server_id)
     .bind(user_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *conn)
     .await?;
     let (owner_id, everyone_id, everyone) = row.ok_or(AppError::NotFound)?;
     let roles: Vec<(i64, i32, i64)> = sqlx::query_as(
@@ -71,19 +100,10 @@ pub async fn member(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResult<
     )
     .bind(server_id)
     .bind(user_id)
-    .fetch_all(db)
+    .fetch_all(&mut *conn)
     .await?;
-    let is_owner = owner_id == user_id;
-    let top = roles.first().map(|&(id, pos, _)| (id, pos)).unwrap_or((everyone_id, 0));
-    Ok(MemberCtx {
-        server_id,
-        user_id,
-        role_ids: roles.iter().map(|r| r.0).collect(),
-        top_role_id: top.0,
-        position: if is_owner { i32::MAX } else { top.1 },
-        perms: perm::effective(everyone as u32, roles.iter().map(|r| r.2 as u32), is_owner),
-        is_owner,
-    })
+    let roles = roles.into_iter().map(|(id, pos, perms)| Ok((id, pos, mask(perms, id)?))).collect::<AppResult<Vec<_>>>()?;
+    Ok(MemberCtx::new(server_id, user_id, owner_id == user_id, (everyone_id, mask(everyone, everyone_id)?), &roles))
 }
 
 /// `server_members.role_id` = высшая роль человека (или @everyone) — её видят старые клиенты.
@@ -102,19 +122,41 @@ pub async fn sync_top_role(conn: &mut SqliteConnection, server_id: i64, user_id:
     Ok(())
 }
 
-/// Канал и твоё место на его сервере. Канал чужого сервера — NotFound.
-pub async fn channel_member(db: &SqlitePool, channel_id: i64, user_id: i64) -> AppResult<(MemberCtx, crate::db::ChannelRow)> {
-    let ch: Option<crate::db::ChannelRow> = sqlx::query_as(crate::db::CHANNEL_SELECT_BY_ID)
-        .bind(channel_id)
-        .fetch_optional(db)
-        .await?;
-    let ch = ch.ok_or(AppError::NotFound)?;
-    let server_id = ch.server_id.ok_or(AppError::NotFound)?;
-    let m = member(db, server_id, user_id).await?;
+/// Канал сервера и ты в нём: `perms` — права **в канале**, остальное — как на сервере.
+/// Канал чужого сервера или без VIEW_CHANNEL — NotFound, как несуществующий.
+pub async fn channel_member(db: &SqlitePool, channel_id: i64, user_id: i64) -> AppResult<(MemberCtx, ChannelRow)> {
+    let (_, m, ch) = channel_access(db, channel_id, user_id).await?;
     Ok((m, ch))
 }
 
-pub async fn is_banned(db: &SqlitePool, server_id: i64, user_id: i64) -> AppResult<bool> {
+/// То же вместе со снимком доступа сервера (канал и снимок прочитаны одной транзакцией).
+pub(crate) async fn channel_access(db: &SqlitePool, channel_id: i64, user_id: i64) -> AppResult<(Access, MemberCtx, ChannelRow)> {
+    let mut tx = db.begin().await?;
+    let found = channel_access_in(&mut tx, channel_id, user_id).await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
+/// То же внутри открытой транзакции.
+pub(crate) async fn channel_access_in(
+    conn: &mut SqliteConnection,
+    channel_id: i64,
+    user_id: i64,
+) -> AppResult<(Access, MemberCtx, ChannelRow)> {
+    let ch: Option<ChannelRow> =
+        sqlx::query_as(crate::db::CHANNEL_SELECT_BY_ID).bind(channel_id).fetch_optional(&mut *conn).await?;
+    let ch = ch.ok_or(AppError::NotFound)?;
+    let server_id = ch.server_id.ok_or(AppError::NotFound)?;
+    let access = Access::load(conn, server_id).await?;
+    let mut m = access.member(user_id).ok_or(AppError::NotFound)?;
+    m.perms = access.perms(user_id, Object::Channel(channel_id));
+    if !perm::has(m.perms, perm::VIEW_CHANNEL) {
+        return Err(AppError::NotFound);
+    }
+    Ok((access, m, ch))
+}
+
+pub async fn is_banned(db: impl sqlx::SqliteExecutor<'_>, server_id: i64, user_id: i64) -> AppResult<bool> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_bans WHERE server_id = ? AND user_id = ?")
         .bind(server_id)
         .bind(user_id)

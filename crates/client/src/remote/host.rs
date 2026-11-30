@@ -56,9 +56,19 @@ pub struct HostAccess {
     /// Какое «на паузе» последним разослано зрителям.
     announced_paused: bool,
     rate: Option<(Instant, u32)>,
+    /// Умеем показывать рисование (слой создан и исключён из захвата).
+    draw: bool,
 }
 
 impl HostAccess {
+    pub fn set_draw(&mut self, on: bool) {
+        self.draw = on;
+    }
+
+    pub fn draw(&self) -> bool {
+        self.draw
+    }
+
     pub fn on_rc(&mut self, from: &str, msg: &RcMsg, now: Instant) -> Vec<HostOut> {
         match msg {
             RcMsg::Request { level } => {
@@ -125,7 +135,7 @@ impl HostAccess {
             out.extend(self.drop_controller());
         }
         self.grants.insert(who.to_string(), Grant { level, session: session.clone() });
-        out.push(HostOut::Send { to: who.to_string(), msg: RcMsg::Grant { level, session } });
+        out.push(HostOut::Send { to: who.to_string(), msg: RcMsg::Grant { level, session, draw: self.draw } });
         out.push(HostOut::BroadcastState);
         out
     }
@@ -331,7 +341,7 @@ mod tests {
         assert!(out.iter().any(|o| matches!(o, HostOut::Ask { who, level: Level::Pointer } if who == "a")));
         assert_eq!(h.pending(), vec![("a".to_string(), Level::Pointer)]);
         let out = h.respond("a", Some(Level::Pointer), s(1), t0);
-        assert_eq!(sent(&out, "a"), vec![RcMsg::Grant { level: Level::Pointer, session: s(1) }]);
+        assert_eq!(sent(&out, "a"), vec![RcMsg::Grant { level: Level::Pointer, session: s(1), draw: false }]);
         assert!(out.iter().any(|o| matches!(o, HostOut::BroadcastState)));
         assert!(h.pending().is_empty());
         assert!(h.accept_ptr("a", &s(1), t0));

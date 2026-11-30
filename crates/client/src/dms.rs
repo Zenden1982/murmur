@@ -10,6 +10,7 @@ use proto::{Channel, ChannelKind, DmChannel, Message, ServerEvent, UnreadChannel
 
 use crate::api::Api;
 use crate::kit::{self, ButtonKind};
+use crate::model::Model;
 use crate::people::People;
 use crate::theme as t;
 use crate::unread::{Unread, badge_text};
@@ -29,7 +30,7 @@ pub const GROUP_NAME: &str = "Групповой звонок";
 
 /// «Канал» группового звонка для голосового движка: тот же «сервер» ЛС, id — минус номер звонка.
 pub fn group_channel(call_id: i64) -> Channel {
-    Channel { id: -call_id, name: GROUP_NAME.into(), kind: ChannelKind::Voice, server_id: DM_SERVER, category_id: None, position: 0, user_limit: None }
+    Channel { id: -call_id, name: GROUP_NAME.into(), kind: ChannelKind::Voice, server_id: DM_SERVER, category_id: None, position: 0, user_limit: None, my_perms: None, private: false, synced: false }
 }
 
 /// Номер группового звонка, если это «канал» группового звонка.
@@ -38,7 +39,7 @@ pub fn group_id(ch: &Channel) -> Option<i64> {
 }
 
 fn channel(dm: &DmChannel, kind: ChannelKind) -> Channel {
-    Channel { id: dm.id, name: dm.user.shown_name().to_string(), kind, server_id: DM_SERVER, category_id: None, position: 0, user_limit: None }
+    Channel { id: dm.id, name: dm.user.shown_name().to_string(), kind, server_id: DM_SERVER, category_id: None, position: 0, user_limit: None, my_perms: None, private: false, synced: false }
 }
 
 /// «Канал» звонка для голосового движка.
@@ -53,7 +54,8 @@ pub fn chat_channel(dm: &DmChannel) -> Channel {
 
 enum Ev {
     List(Result<Vec<DmChannel>, String>),
-    Unread(Result<Vec<UnreadChannel>, String>),
+    /// Номер запроса и ответ `GET /unread`.
+    Unread(u64, Result<Vec<UnreadChannel>, String>),
     Opened(Result<DmChannel, String>),
 }
 
@@ -64,6 +66,9 @@ pub struct Dms {
     tx: std_mpsc::Sender<Ev>,
     rx: std_mpsc::Receiver<Ev>,
     list: Vec<DmChannel>,
+    /// Запросы непрочитанных: номер последнего отправленного и последнего применённого (ответы могут прийти не по порядку).
+    unread_sent: u64,
+    unread_applied: u64,
     /// Не удалось открыть диалог (показать человеку).
     pub error: Option<String>,
 }
@@ -71,7 +76,7 @@ pub struct Dms {
 impl Dms {
     pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context, api: Api) -> Self {
         let (tx, rx) = std_mpsc::channel();
-        Self { rt, ctx, api, tx, rx, list: Vec::new(), error: None }
+        Self { rt, ctx, api, tx, rx, list: Vec::new(), unread_sent: 0, unread_applied: 0, error: None }
     }
 
     /// Новая сессия: всё забыть.
@@ -93,11 +98,17 @@ impl Dms {
     }
 
     /// Перечитать диалоги и непрочитанные (вход, переподключение потока).
-    pub fn fetch(&self) {
+    pub fn fetch(&mut self) {
         self.fetch_list();
-        let api = self.api.clone();
+        self.fetch_unread();
+    }
+
+    /// Перечитать непрочитанные (ещё и когда открылся доступ к каналу или его истории).
+    pub fn fetch_unread(&mut self) {
+        self.unread_sent += 1;
+        let (api, n) = (self.api.clone(), self.unread_sent);
         // старый бэкенд (404) — просто без непрочитанных
-        self.spawn(async move { Ev::Unread(api.unread().await.map_err(|e| e.message)) });
+        self.spawn(async move { Ev::Unread(n, api.unread().await.map_err(|e| e.message)) });
     }
 
     pub fn fetch_list(&self) {
@@ -158,7 +169,7 @@ impl Dms {
     }
 
     /// Разобрать ответы. Возвращает id диалога, который надо открыть.
-    pub fn poll(&mut self, unread: &mut Unread, people: &mut People) -> Option<i64> {
+    pub fn poll(&mut self, unread: &mut Unread, people: &mut People, model: &Model) -> Option<i64> {
         let mut open = None;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -173,8 +184,15 @@ impl Dms {
                     log::warn!("ЛС: {e}");
                     self.error = Some(format!("Не удалось загрузить список личных сообщений: {e}"));
                 }
-                Ev::Unread(Ok(u)) => unread.set(u),
-                Ev::Unread(Err(e)) => log::warn!("непрочитанные: {e}"),
+                Ev::Unread(n, Ok(mut u)) => {
+                    // ответ старее уже применённого не нужен, а про пропавшие каналы он мог устареть
+                    if n > self.unread_applied {
+                        self.unread_applied = n;
+                        u.retain(|c| !model.is_gone(c.channel_id));
+                        unread.set(u, &model.live_only());
+                    }
+                }
+                Ev::Unread(_, Err(e)) => log::warn!("непрочитанные: {e}"),
                 Ev::Opened(Ok(d)) => {
                     people.learn(d.user.clone());
                     open = Some(d.id);
@@ -350,4 +368,29 @@ pub fn incoming_window_for(ctx: &egui::Context, people: &People, key: (&str, i64
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_unread_answers_do_not_return_old_counts() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let api = Api::new("http://127.0.0.1:9", None);
+        let mut dms = Dms::new(rt.handle().clone(), egui::Context::default(), api.clone());
+        let mut people = People::new(rt.handle().clone(), egui::Context::default(), api);
+        let mut unread = Unread::default();
+        let mut model = Model::with_me(5);
+        model.set_servers(vec![proto::Server { id: 1, name: "s".into(), owner_id: 9, ..Default::default() }]);
+        let ch: Channel = serde_json::from_str(r#"{"id":7,"name":"c","kind":"text","server_id":1}"#).unwrap();
+        model.set_layout(1, proto::ChannelLayout { categories: vec![], channels: vec![ch] });
+        model.set_layout(1, proto::ChannelLayout { categories: vec![], channels: vec![] });
+        let row = |channel_id, count| UnreadChannel { channel_id, server_id: Some(1), count, last_message_id: 10 };
+        dms.tx.send(Ev::Unread(2, Ok(vec![row(7, 3), row(8, 4)]))).unwrap();
+        dms.tx.send(Ev::Unread(1, Ok(vec![row(8, 1)]))).unwrap();
+        dms.poll(&mut unread, &mut people, &model);
+        assert_eq!(unread.count(7), 0, "канал пропал, пока шёл запрос");
+        assert_eq!(unread.count(8), 4, "ответ прежнего запроса не затёр новый");
+    }
 }

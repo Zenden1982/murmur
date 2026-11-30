@@ -197,6 +197,11 @@ impl Lru {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+
+    /// Забыть (без вытеснения) всё, кроме подходящих id.
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.items.retain(|(k, _, _)| keep(k));
+    }
 }
 
 #[cfg(test)]

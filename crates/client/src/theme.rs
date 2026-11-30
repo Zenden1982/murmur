@@ -209,6 +209,18 @@ pub fn icon_fill(size: f32) -> FontId {
 }
 
 pub fn install(ctx: &egui::Context) {
+    install_fonts(ctx);
+    set_theme(ctx, crate::config::ThemePref::System);
+}
+
+/// Шрифты и размеры для проверок вёрстки (общую для всех тестов тему не меняет).
+#[cfg(test)]
+pub fn install_for_test(ctx: &egui::Context) {
+    install_fonts(ctx);
+    apply_visuals(ctx, &DARK);
+}
+
+fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
         fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
@@ -236,8 +248,6 @@ pub fn install(ctx: &egui::Context) {
     }
     fonts.families.insert(FontFamily::Name(PH_FILL.into()), vec!["murmur-icons-fill".into(), PH_FILL.into(), "nunito".into()]);
     ctx.set_fonts(fonts);
-
-    set_theme(ctx, crate::config::ThemePref::System);
 }
 
 /// Визуальные стили egui под палитру (обе темы egui — одинаково, чтобы не зависеть от системной).

@@ -52,6 +52,10 @@ impl Held {
         }
     }
 
+    pub fn has_button(&self, b: Btn) -> bool {
+        self.buttons.contains_key(&btn_key(b))
+    }
+
     #[cfg_attr(not(test), allow(dead_code))] // для тестов
     pub fn any(&self) -> bool {
         !self.keys.is_empty() || !self.buttons.is_empty()

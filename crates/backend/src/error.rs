@@ -9,6 +9,8 @@ use proto::ErrorBody;
 pub enum AppError {
     Unauthorized,
     Forbidden,
+    /// 403 с пояснением для пользователя.
+    Denied(String),
     NotFound,
     BadCredentials,
     InvalidInvite,
@@ -56,6 +58,7 @@ impl IntoResponse for AppError {
                 "forbidden",
                 "недостаточно прав".into(),
             ),
+            AppError::Denied(m) => (StatusCode::FORBIDDEN, "forbidden", m.clone()),
             AppError::NotFound => (StatusCode::NOT_FOUND, "not_found", "не найдено".into()),
             AppError::BadCredentials => (
                 StatusCode::UNAUTHORIZED,

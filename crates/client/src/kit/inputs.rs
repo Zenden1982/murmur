@@ -1,6 +1,6 @@
 //! Поля ввода, переключатель, ползунок, выпадающий список, клавиша.
 
-use eframe::egui::{self, Color32, CornerRadius, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2};
 
 use super::HOVER_S;
 use crate::theme as t;
@@ -30,6 +30,78 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     painter.circle_filled(pos2(x, rect.center().y + 0.5), 9.5, Color32::from_black_alpha(30));
     painter.circle_filled(pos2(x, rect.center().y), 9.0, Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Право в канале: запретить / как на сервере / разрешить.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tri {
+    Deny,
+    Neutral,
+    Allow,
+}
+
+impl Tri {
+    pub const ALL: [Tri; 3] = [Tri::Deny, Tri::Neutral, Tri::Allow];
+}
+
+/// Ширина переключателя на три положения.
+pub const TRI_W: f32 = 96.0;
+
+/// Переключатель на три положения: ✕ / ／ / ✓. `blocks` — почему положение недоступно (видно в подсказке).
+/// Возвращает новое положение, если его выбрали.
+pub fn tri_switch(ui: &mut Ui, value: Tri, enabled: bool, blocks: [Option<&str>; 3]) -> Option<Tri> {
+    let p = t::p();
+    let (rect, base) = ui.allocate_exact_size(vec2(TRI_W, 27.0), Sense::hover());
+    let radius = CornerRadius::same(7);
+    ui.painter().rect_filled(rect, radius, p.bg);
+    let w = rect.width() / 3.0;
+    let mut out = None;
+    for (i, (to, block)) in Tri::ALL.into_iter().zip(blocks).enumerate() {
+        let r = egui::Rect::from_min_size(rect.min + vec2(w * i as f32, 0.0), vec2(w, rect.height()));
+        let on = to == value;
+        let free = enabled && !on && block.is_none();
+        let resp = ui.interact(r, base.id.with(i), if free { Sense::click() } else { Sense::hover() });
+        let (fill, on_color, tip) = match to {
+            Tri::Deny => (p.danger, Color32::WHITE, "Запретить"),
+            Tri::Neutral => (p.border_strong, p.text, "Как на сервере"),
+            Tri::Allow => (p.accent_strong, p.on_accent, "Разрешить"),
+        };
+        let corners = match to {
+            Tri::Deny => CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 },
+            Tri::Neutral => CornerRadius::ZERO,
+            Tri::Allow => CornerRadius { nw: 0, sw: 0, ne: 7, se: 7 },
+        };
+        let painter = ui.painter();
+        if on {
+            painter.rect_filled(r, corners, fill);
+        } else if free && resp.hovered() {
+            painter.rect_filled(r, corners, p.row_active);
+        }
+        let color = match (on, free) {
+            (true, _) => on_color,
+            (false, true) => p.text_muted,
+            (false, false) => p.text_faint.gamma_multiply(0.45),
+        };
+        let c = r.center();
+        match to {
+            Tri::Deny => painter.text(c, Align2::CENTER_CENTER, egui_phosphor::regular::X, t::font(14.0), color),
+            Tri::Neutral => {
+                painter.line_segment([c + vec2(-3.5, 6.0), c + vec2(3.5, -6.0)], Stroke::new(1.5, color));
+                egui::Rect::NOTHING
+            }
+            Tri::Allow => painter.text(c, Align2::CENTER_CENTER, egui_phosphor::regular::CHECK, t::font(14.0), color),
+        };
+        if i > 0 {
+            painter.vline(r.left(), r.y_range(), Stroke::new(1.0, p.border_strong));
+        }
+        if resp.clicked() {
+            out = Some(to);
+        }
+        let resp = if free { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+        resp.on_hover_text(block.unwrap_or(tip));
+    }
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
+    out
 }
 
 /// Сегментированный переключатель: серая подложка, выбранный вариант — белая «таблетка» с тенью.

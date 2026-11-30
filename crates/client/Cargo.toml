@@ -127,6 +127,8 @@ sha2 = "0.11"
 emojis = "0.9"
 twemoji-assets = { version = "1.5.1", default-features = false, features = ["png"] }
 unicode-segmentation = "1"
+# Линии рисования на слое поверх экрана (сглаживание).
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"

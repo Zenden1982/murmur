@@ -235,7 +235,7 @@ impl From<InviteRow> for Invite {
 
 /// Столбцы для `ChannelRow` (`WHERE id = ?`).
 pub(crate) const CHANNEL_SELECT_BY_ID: &str =
-    "SELECT id, name, kind, server_id, category_id, position, user_limit FROM channels WHERE id = ?";
+    "SELECT id, name, kind, server_id, category_id, position, user_limit, perms_synced FROM channels WHERE id = ?";
 
 #[derive(sqlx::FromRow, Debug, Clone)]
 pub(crate) struct ChannelRow {
@@ -246,6 +246,8 @@ pub(crate) struct ChannelRow {
     pub category_id: Option<i64>,
     pub position: i64,
     pub user_limit: Option<i64>,
+    /// Права меняются вместе с категорией.
+    pub perms_synced: bool,
 }
 
 impl TryFrom<ChannelRow> for Channel {
@@ -259,6 +261,10 @@ impl TryFrom<ChannelRow> for Channel {
             category_id: r.category_id,
             position: r.position as i32,
             user_limit: r.user_limit.map(|n| n as u32),
+            // права конкретного человека и замок заполняет access.rs
+            my_perms: None,
+            private: false,
+            synced: r.perms_synced,
             id: r.id,
             name: r.name,
             kind,

@@ -28,11 +28,13 @@ pub struct GuestAccess {
     took_at: Option<Instant>,
     paused: bool,
     layout: String,
+    /// Стример показывает рисование (последнее из Grant/State).
+    draw: bool,
 }
 
 impl Default for GuestAccess {
     fn default() -> Self {
-        Self { phase: GuestPhase::Idle, asked_at: None, want_take: false, take_now: false, took_at: None, paused: false, layout: String::new() }
+        Self { phase: GuestPhase::Idle, asked_at: None, want_take: false, take_now: false, took_at: None, paused: false, layout: String::new(), draw: false }
     }
 }
 
@@ -56,8 +58,9 @@ impl GuestAccess {
         match msg {
             // Разрешение — только на свой запрос (иначе чужой клиент «назначил» бы нам управление и читал клавиатуру).
             RcMsg::Grant { .. } if !matches!(self.phase, GuestPhase::Requested { .. }) && self.asked_at.is_none() => None,
-            RcMsg::Grant { level, session } => {
+            RcMsg::Grant { level, session, draw } => {
                 self.asked_at = None;
+                self.draw = *draw;
                 self.phase = GuestPhase::Granted { level: *level, session: session.clone(), controlling: false };
                 if self.want_take && *level == Level::Control {
                     self.take_now = true;
@@ -82,8 +85,9 @@ impl GuestAccess {
                 self.reset();
                 had.then(|| "Друг забрал доступ".into())
             }
-            RcMsg::State { entries, layout } => {
+            RcMsg::State { entries, layout, draw } => {
                 self.layout = layout.clone();
+                self.draw = *draw;
                 if let GuestPhase::Granted { level, controlling, .. } = &mut self.phase {
                     match entries.iter().find(|e| e.who == me) {
                         Some(e) => {
@@ -114,6 +118,7 @@ impl GuestAccess {
         self.want_take = false;
         self.take_now = false;
         self.paused = false;
+        self.draw = false;
     }
 
     /// «Взять управление» / «Вернуть указку». Без права управления — запрос стримеру.
@@ -178,6 +183,11 @@ impl GuestAccess {
         self.paused && self.controlling()
     }
 
+    /// Можно ли рисовать на этой трансляции (умеет ли стример показывать).
+    pub fn draw(&self) -> bool {
+        self.draw
+    }
+
     pub fn layout(&self) -> &str {
         &self.layout
     }
@@ -192,7 +202,7 @@ mod tests {
         Session(format!("{n:032x}"))
     }
     fn state(who: &str, level: Level, controlling: bool) -> RcMsg {
-        RcMsg::State { entries: vec![StateEntry { who: who.into(), level, controlling, paused: false }], layout: "RU".into() }
+        RcMsg::State { entries: vec![StateEntry { who: who.into(), level, controlling, paused: false }], layout: "RU".into(), draw: false }
     }
 
     #[test]
@@ -201,7 +211,7 @@ mod tests {
         let mut g = GuestAccess::default();
         assert_eq!(g.request(Level::Control, t0), Some(RcMsg::Request { level: Level::Control }));
         assert_eq!(g.phase(), &GuestPhase::Requested { level: Level::Control });
-        assert_eq!(g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me"), None);
+        assert_eq!(g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me"), None);
         assert_eq!(g.session(), Some(&s(1)));
         assert!(!g.controlling());
         assert_eq!(g.take(true, t0), Some(RcMsg::Take { session: s(1), on: true }));
@@ -218,12 +228,12 @@ mod tests {
         let t0 = Instant::now();
         let mut g = GuestAccess::default();
         g.request(Level::Pointer, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Pointer, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Pointer, session: s(1), draw: false }, "me");
         assert_eq!(g.take(true, t0), Some(RcMsg::Request { level: Level::Control }));
         assert!(!g.controlling());
         assert!(g.upgrade_pending());
         // разрешили — сразу берём управление с новой сессией
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(2) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(2), draw: false }, "me");
         assert_eq!(g.pending_take(), Some(RcMsg::Take { session: s(2), on: true }));
         assert!(g.controlling());
         assert_eq!(g.pending_take(), None);
@@ -234,7 +244,7 @@ mod tests {
         let t0 = Instant::now();
         let mut g = GuestAccess::default();
         g.request(Level::Pointer, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Pointer, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Pointer, session: s(1), draw: false }, "me");
         g.take(true, t0);
         assert!(g.on_rc(&RcMsg::Deny, "me").is_some());
         assert_eq!(g.session(), Some(&s(1)));
@@ -246,7 +256,7 @@ mod tests {
         let t0 = Instant::now();
         let mut g = GuestAccess::default();
         g.request(Level::Control, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         g.take(true, t0);
         assert!(g.on_rc(&RcMsg::Revoke, "me").is_some());
         assert_eq!(g.phase(), &GuestPhase::Idle);
@@ -271,14 +281,14 @@ mod tests {
         // пока ждём ответа, чужое состояние не сбрасывает запрос
         g.on_rc(&state("other", Level::Pointer, false), "me");
         assert_eq!(g.phase(), &GuestPhase::Requested { level: Level::Control });
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         g.take(true, t0);
         g.on_rc(&state("other", Level::Control, true), "me");
         assert_eq!(g.phase(), &GuestPhase::Idle);
         // стример отдал управление другому: я остаюсь с доступом, но не управляю
         let mut g = GuestAccess::default();
         g.request(Level::Control, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         g.take(true, t0);
         g.on_rc_at(&state("me", Level::Control, false), "me", t0 + Duration::from_secs(3));
         assert!(!g.controlling());
@@ -287,7 +297,7 @@ mod tests {
     #[test]
     fn unrequested_grant_ignored() {
         let mut g = GuestAccess::default();
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         assert_eq!(g.phase(), &GuestPhase::Idle);
         assert_eq!(g.session(), None);
     }
@@ -297,7 +307,7 @@ mod tests {
         let t0 = Instant::now();
         let mut g = GuestAccess::default();
         g.request(Level::Control, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         g.on_rc(&state("me", Level::Control, true), "me");
         assert!(!g.controlling(), "только своё «Взять управление» включает управление");
     }
@@ -307,13 +317,28 @@ mod tests {
         let t0 = Instant::now();
         let mut g = GuestAccess::default();
         g.request(Level::Control, t0);
-        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1) }, "me");
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(1), draw: false }, "me");
         g.take(true, t0);
         // State, отправленный до того, как стример получил Take, — не выключает
         g.on_rc_at(&state("me", Level::Control, false), "me", t0 + Duration::from_millis(500));
         assert!(g.controlling());
         g.on_rc_at(&state("me", Level::Control, false), "me", t0 + Duration::from_millis(2500));
         assert!(!g.controlling());
+    }
+
+    #[test]
+    fn guest_draw_follows_grant_and_state() {
+        let t0 = Instant::now();
+        let mut g = GuestAccess::default();
+        g.request(Level::Pointer, t0);
+        g.on_rc(&RcMsg::Grant { level: Level::Pointer, session: s(1), draw: true }, "me");
+        assert!(g.draw());
+        g.on_rc(&state("me", Level::Pointer, false), "me"); // draw: false
+        assert!(!g.draw());
+        g.request(Level::Control, t0);
+        g.on_rc(&RcMsg::Grant { level: Level::Control, session: s(2), draw: true }, "me");
+        g.on_rc(&RcMsg::Revoke, "me");
+        assert!(!g.draw());
     }
 
     #[test]

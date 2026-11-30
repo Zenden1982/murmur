@@ -200,7 +200,7 @@ async fn unknown_bits_rejected() {
     let t = setup().await;
     let (srv, [o, ..]) = crew(&t).await;
     let r = create_ok(&t, &o.0, srv.id, "x").await;
-    assert_eq!(patch(&t, &o.0, srv.id, r.id, json!({"permissions": 1u32 << 16})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(patch(&t, &o.0, srv.id, r.id, json!({"permissions": 1u32 << 18})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -555,3 +555,18 @@ async fn delete_role_keeps_desynced_holder() {
     assert_eq!(db_role_id(&t, srv.id, u.1).await, everyone, "высшая роль пересчитана");
 }
 
+/// Создание, правка и удаление роли сначала читают, потом пишут: чужая запись между ними не мешает.
+#[tokio::test]
+async fn role_changes_survive_concurrent_write() {
+    let mut d = setup_on_disk().await;
+    let owner = d.t.user("okabe").await;
+    let srv = d.t.create_server(&owner.0, "Лаб").await;
+    let role = srv.roles.iter().find(|r| r.name == "Модератор").unwrap().id;
+    let uri = format!("/servers/{}/roles/{role}", srv.id);
+    let created = d.call_with_conflicts(Method::POST, &format!("/servers/{}/roles", srv.id), &owner.0, json!({"name": "Новая"})).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let edited = d.call_with_conflicts(Method::PATCH, &uri, &owner.0, json!({"permissions": 0})).await;
+    let deleted = d.call_with_conflicts(Method::DELETE, &uri, &owner.0, json!({})).await;
+    assert_eq!((edited.0, deleted.0), (StatusCode::OK, StatusCode::NO_CONTENT), "{} {}", edited.1, deleted.1);
+    d.close().await;
+}

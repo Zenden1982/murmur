@@ -4,39 +4,12 @@ mod common;
 
 use axum::{
     body::Body,
-    http::{Method, Request, StatusCode, header},
+    http::{Method, Request, StatusCode},
 };
-use base64::Engine;
+use backend::access::{self, Object};
 use common::*;
-use http_body_util::BodyExt;
-use livekit_api::access_token::AccessToken;
-use proto::{VoiceRoster, perm};
-use sha2::{Digest, Sha256};
+use proto::{AccessTarget, VoiceRoster, perm};
 use tower::ServiceExt;
-
-fn signed(body: &str, secret: &str) -> String {
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body.as_bytes()));
-    AccessToken::with_api_key(LK_KEY, secret).with_sha256(&hash).to_jwt().unwrap()
-}
-
-async fn hook_with(t: &T, body: String, secret: &str) -> StatusCode {
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri("/livekit/webhook")
-        .header(header::AUTHORIZATION, signed(&body, secret))
-        .header(header::CONTENT_TYPE, "application/webhook+json")
-        .body(Body::from(body))
-        .unwrap();
-    let resp = t.app.clone().oneshot(req).await.unwrap();
-    let s = resp.status();
-    let _ = resp.into_body().collect().await;
-    s
-}
-
-async fn hook(t: &T, event: &str, room: &str, identity: &str, sid: &str) {
-    let body = format!(r#"{{"event":"{event}","room":{{"name":"{room}"}},"participant":{{"identity":"{identity}","sid":"{sid}"}}}}"#);
-    assert_eq!(hook_with(t, body, LK_SECRET).await, StatusCode::OK);
-}
 
 async fn voice_of(t: &T, tok: &str, server: i64) -> Vec<VoiceRoster> {
     let (s, v) = t.call(Method::GET, &format!("/servers/{server}/voice"), Some(tok), None).await;
@@ -156,11 +129,6 @@ async fn join(t: &T, tok: &str, ch: i64) -> (StatusCode, serde_json::Value) {
     t.call(Method::POST, &format!("/channels/{ch}/join"), Some(tok), None).await
 }
 
-fn grants_of(v: serde_json::Value) -> livekit_api::access_token::VideoGrants {
-    let j: proto::JoinResponse = serde_json::from_value(v).unwrap();
-    livekit_api::access_token::TokenVerifier::with_api_key(LK_KEY, LK_SECRET).verify(&j.livekit_token).unwrap().video
-}
-
 /// Источники, выставленные человеку последним вызовом set_sources.
 fn last_sources(t: &T, room: &str, uid: i64) -> Option<Vec<String>> {
     t.rooms.sources().into_iter().rev().find(|(r, i, _)| r == room && *i == uid.to_string()).map(|(_, _, s)| s)
@@ -190,14 +158,14 @@ async fn token_without_media_perms_cannot_publish() {
     t.add_member(srv.id, uid, 0).await;
     let (_, ch) = voice_room(&t, srv.id).await;
     let everyone = everyone_role(&t, &owner, srv.id).await;
-    set_role_perms(&t, &owner, srv.id, everyone, perm::CONNECT).await;
+    set_role_perms(&t, &owner, srv.id, everyone, perm::VIEW_CHANNEL | perm::CONNECT).await;
     let (s, v) = join(&t, &tok, ch).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let g = grants_of(v);
     assert_eq!(g.can_publish, Some(false));
     assert!(g.can_publish_sources.is_empty());
     assert_eq!(g.can_subscribe, Some(true), "слушать можно");
-    set_role_perms(&t, &owner, srv.id, everyone, perm::CONNECT | perm::SPEAK).await;
+    set_role_perms(&t, &owner, srv.id, everyone, perm::VIEW_CHANNEL | perm::CONNECT | perm::SPEAK).await;
     let g = grants_of(join(&t, &tok, ch).await.1);
     assert_eq!(g.can_publish, Some(true));
     assert_eq!(g.can_publish_sources, vec!["microphone".to_string()]);
@@ -235,6 +203,7 @@ async fn losing_connect_kicks_from_voice() {
     assert!(t.removed().is_empty());
     // сняли роль → права войти больше нет → выкинут
     set_roles(vec![]).await;
+    eventually("выкинут первый раз", || t.removed().len() == 1).await;
     assert_eq!(t.removed(), vec![(room.clone(), uid.to_string())]);
     assert!(voice_of(&t, &owner, srv.id).await[0].user_ids == vec![oid]);
     // снова в голосе по роли; убрали CONNECT у самой роли → выкинут
@@ -294,15 +263,287 @@ async fn transfer_refreshes_voice_rights_of_both() {
     let (room, _) = voice_room(&t, srv.id).await;
     let everyone = everyone_role(&t, &owner, srv.id).await;
     t.set_voice(&room, &[oid, uid]).await;
-    set_role_perms(&t, &owner, srv.id, everyone, perm::CONNECT).await;
+    set_role_perms(&t, &owner, srv.id, everyone, perm::VIEW_CHANNEL | perm::CONNECT).await;
     eventually("права после смены @everyone", || last_sources(&t, &room, uid).is_some()).await;
     assert_eq!(last_sources(&t, &room, uid), Some(vec![]), "только слушать");
     let (s, v) = t.call(Method::POST, &format!("/servers/{}/transfer", srv.id), Some(&owner), Some(serde_json::json!({"user_id": uid}))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(
-        last_sources(&t, &room, uid),
-        Some(["microphone", "camera", "screen_share", "screen_share_audio"].map(String::from).to_vec()),
-        "новому владельцу — всё"
-    );
+    eventually("новому владельцу — всё", || {
+        last_sources(&t, &room, uid) == Some(["microphone", "camera", "screen_share", "screen_share_audio"].map(String::from).to_vec())
+    })
+    .await;
+    eventually("права прежнего владельца пересчитаны", || last_sources(&t, &room, oid).is_some_and(|s| s.is_empty())).await;
     assert_eq!(last_sources(&t, &room, oid), Some(vec![]), "прежнему — по его ролям (только @everyone)");
+}
+
+// ---------------------------------------------------------------- права в каждом канале (роли, этап 2)
+
+/// Владелец и участник сидят в двух голосовых каналах сразу: (сервер, владелец, участник, [(комната, канал); 2]).
+async fn two_rooms(t: &T) -> (i64, (String, i64), (String, i64), [(String, i64); 2]) {
+    let (owner, user) = (t.user("okabe").await, t.user("mayuri").await);
+    let srv = t.create_server(&owner.0, "Лаб").await.id;
+    t.add_member(srv, user.1, 0).await;
+    let (_, v) = t.call(Method::POST, &format!("/servers/{srv}/channels"), Some(&owner.0), Some(serde_json::json!({"name": "второй", "kind": "voice"}))).await;
+    let second = v["id"].as_i64().unwrap();
+    let rooms = [voice_room(t, srv).await, (format!("srv-{srv}-ch-{second}"), second)];
+    for (room, _) in &rooms {
+        t.set_voice(room, &[owner.1, user.1]).await;
+    }
+    (srv, owner, user, rooms)
+}
+
+/// Кто сейчас в комнате по данным LiveKit.
+fn inside(t: &T, room: &str) -> Vec<String> {
+    t.rooms.listing.lock().unwrap().iter().find(|(r, _)| r == room).map(|(_, ids)| ids.clone()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn refresh_uses_each_channel() {
+    let t = setup().await;
+    let (srv, owner, user, [(r1, _), (r2, c2)]) = two_rooms(&t).await;
+    set_row(&t, Object::Channel(c2), AccessTarget::User(user.1), 0, perm::SPEAK | perm::STREAM).await;
+    access::changed(&t.state, srv).await;
+    let all = || Some(["microphone", "camera", "screen_share", "screen_share_audio"].map(String::from).to_vec());
+    eventually("права выставлены в обеих комнатах обоим", || {
+        [&r1, &r2].iter().all(|r| last_sources(&t, r, user.1).is_some() && last_sources(&t, r, owner.1).is_some())
+    })
+    .await;
+    assert_eq!(last_sources(&t, &r1, user.1), all());
+    assert_eq!(last_sources(&t, &r2, user.1), Some(vec!["camera".to_string()]));
+    assert_eq!((last_sources(&t, &r1, owner.1), last_sources(&t, &r2, owner.1)), (all(), all()));
+    assert!(t.removed().is_empty());
+    // нет CONNECT только во втором — выкинут только оттуда
+    set_row(&t, Object::Channel(c2), AccessTarget::User(user.1), 0, perm::CONNECT).await;
+    access::changed(&t.state, srv).await;
+    eventually("выкинут из второго", || !t.removed().is_empty()).await;
+    assert_eq!(t.removed(), vec![(r2.clone(), user.1.to_string())]);
+}
+
+#[tokio::test]
+async fn losing_view_kicks() {
+    let t = setup().await;
+    let (srv, owner, user, [(r1, c1), (r2, _)]) = two_rooms(&t).await;
+    set_row(&t, Object::Channel(c1), AccessTarget::User(user.1), perm::CONNECT, perm::VIEW_CHANNEL).await;
+    access::changed(&t.state, srv).await;
+    eventually("выкинут", || !t.removed().is_empty()).await;
+    eventually("второй канал пересчитан", || last_sources(&t, &r2, user.1).is_some()).await;
+    assert_eq!(t.removed(), vec![(r1.clone(), user.1.to_string())], "CONNECT без VIEW_CHANNEL не считается");
+    assert_eq!(voice_of(&t, &owner.0, srv).await[0].user_ids, vec![owner.1]);
+    // удалил аккаунт — выкинут отовсюду
+    assert_eq!(
+        t.call(Method::POST, "/auth/delete", Some(&user.0), Some(serde_json::json!({"password": "password123"}))).await.0,
+        StatusCode::NO_CONTENT
+    );
+    eventually("выкинут и из второго", || t.removed().contains(&(r2.clone(), user.1.to_string()))).await;
+}
+
+#[tokio::test]
+async fn refreshes_run_in_order() {
+    let t = setup().await;
+    let (srv, _, user, [(r1, c1), (r2, _)]) = two_rooms(&t).await;
+    // в голосе только тот, чьи права меняются: задержка должна достаться именно его первому запросу
+    t.set_voice(&r1, &[user.1]).await;
+    t.set_voice(&r2, &[]).await;
+    let me = AccessTarget::User(user.1);
+    t.rooms.slow_sources.store(1, std::sync::atomic::Ordering::SeqCst);
+    // первый пересчёт застревает в LiveKit со старыми правами, права меняются, идёт второй
+    access::changed(&t.state, srv).await;
+    eventually("первый пересчёт начался", || t.rooms.slow_sources.load(std::sync::atomic::Ordering::SeqCst) == 0).await;
+    set_row(&t, Object::Channel(c1), me, 0, perm::SPEAK | perm::CAMERA | perm::STREAM).await;
+    access::changed(&t.state, srv).await;
+    assert!(t.rooms.sources().is_empty(), "раскладки не ждут LiveKit");
+    eventually("оба пересчёта закончились", || t.rooms.sources().len() == 2).await;
+    assert_eq!(t.rooms.sources()[0].2.len(), 4, "первый пересчёт шёл ещё со старыми правами");
+    assert_eq!(last_sources(&t, &r1, user.1), Some(vec![]), "последними — новые права");
+}
+
+#[tokio::test]
+async fn reconcile_kicks_without_access() {
+    let t = setup().await;
+    let (_, owner, user, [(r1, c1), (r2, _)]) = two_rooms(&t).await;
+    let uid = user.1.to_string();
+    // доступ снят прямо в базе, состав комнат не менялся; LiveKit на первый запрос отвечает ошибкой
+    set_row(&t, Object::Channel(c1), AccessTarget::User(user.1), 0, perm::VIEW_CHANNEL).await;
+    t.rooms.fail_remove.store(1, std::sync::atomic::Ordering::SeqCst);
+    backend::voice::reconcile(&t.state).await.unwrap();
+    assert!(t.removed().is_empty());
+    assert_eq!(inside(&t, &r1), vec![owner.1.to_string(), uid.clone()], "ошибка LiveKit — человек ещё в комнате");
+    backend::voice::reconcile(&t.state).await.unwrap();
+    assert_eq!(t.removed(), vec![(r1.clone(), uid.clone())], "следующая сверка его выкинула");
+    assert_eq!(inside(&t, &r1), vec![owner.1.to_string()]);
+    assert_eq!(inside(&t, &r2).len(), 2, "во втором канале доступ есть");
+}
+
+#[tokio::test]
+async fn reconcile_kicks_strangers_and_from_missing_channel() {
+    let t = setup().await;
+    let (srv, owner, _, [(r1, _), _]) = two_rooms(&t).await;
+    let (stranger, gone) = (t.user("suzuha").await.1, format!("srv-{srv}-ch-99999"));
+    let no_server = "srv-99999-ch-1".to_string();
+    t.set_voice(&r1, &[owner.1, stranger]).await;
+    t.set_voice(&gone, &[owner.1]).await;
+    t.set_voice(&no_server, &[owner.1]).await;
+    let own = owner.1.to_string();
+    assert_eq!(t.removed(), vec![(r1, stranger.to_string()), (gone, own.clone()), (no_server, own)]);
+}
+
+/// Токен выдан до запрета: права применяются, как только человек вошёл (и при каждом новом входе).
+#[tokio::test]
+async fn joining_applies_current_rights() {
+    let s = stage().await;
+    let (room, uid) = (s.room(s.voice), s.user.1);
+    let token = grants_of(s.join(&s.user.0, s.voice).await.1);
+    assert!(token.can_publish_sources.contains(&"microphone".to_string()));
+    set_row(&s.t, Object::Channel(s.voice), AccessTarget::User(uid), 0, perm::SPEAK).await;
+    for (n, sid) in [(1, "PA_1"), (2, "PA_2")] {
+        hook(&s.t, "participant_joined", &room, &uid.to_string(), sid).await;
+        eventually("права применены после входа", || s.t.rooms.sources().len() == n).await;
+        assert_eq!(last_sources(&s.t, &room, uid), Some(["camera", "screen_share", "screen_share_audio"].map(String::from).to_vec()));
+    }
+    assert!(s.t.removed().is_empty());
+}
+
+/// Доступ сняли после проверки в вебхуке: до записи в состав или пока проверка после входа ждёт своей очереди.
+#[tokio::test]
+async fn access_lost_while_joining_kicks() {
+    let s = stage().await;
+    let (room, uid) = (s.room(s.voice), s.user.1);
+    let (obj, me) = (Object::Channel(s.voice), AccessTarget::User(uid));
+    set_row(&s.t, obj, me, 0, perm::VIEW_CHANNEL).await;
+    backend::voice::joined(&s.t.state, &room, uid, "PA_1");
+    eventually("выкинут", || s.t.removed().len() == 1).await;
+    assert!(s.rosters(&s.owner.0).await.is_empty());
+
+    set_row(&s.t, obj, me, 0, 0).await;
+    let lock = s.t.state.inner.voice_locks.of(s.srv);
+    let turn = lock.lock().await;
+    hook(&s.t, "participant_joined", &room, &uid.to_string(), "PA_2").await;
+    assert_eq!(s.rosters(&s.owner.0).await[0].user_ids, vec![uid], "вебхук его пропустил");
+    set_row(&s.t, obj, me, 0, perm::CONNECT).await;
+    assert_eq!(s.t.removed().len(), 1, "пока очередь занята, ничего не происходит");
+    drop(turn);
+    eventually("выкинут снова", || s.t.removed().len() == 2).await;
+    assert_eq!(s.t.removed(), vec![(room.clone(), uid.to_string()); 2]);
+    assert!(s.t.rooms.sources().is_empty());
+}
+
+/// Сверка повторяет только неудачные set_sources — и только пока человек в комнате.
+#[tokio::test]
+async fn reconcile_retries_only_failed_sources() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = stage().await;
+    let (room, rooms, state) = (s.room(s.voice), &s.t.rooms, &s.t.state);
+    let set_listing = |ids: &[i64]| *rooms.listing.lock().unwrap() = vec![(room.clone(), ids.iter().map(|i| i.to_string()).collect())];
+    let done = || rooms.sources().iter().map(|(_, id, _)| id.parse().unwrap()).collect::<Vec<i64>>();
+    let fail = async |id: i64, sid: &str| {
+        rooms.fail_sources.store(1, SeqCst);
+        hook(&s.t, "participant_joined", &room, &id.to_string(), sid).await;
+        eventually("запрос не удался", || rooms.fail_sources.load(SeqCst) == 0).await;
+    };
+    hook(&s.t, "participant_joined", &room, &s.owner.1.to_string(), "PA_1").await;
+    eventually("права владельца применены", || done() == [s.owner.1]).await;
+    fail(s.user.1, "PA_2").await;
+    set_listing(&[s.owner.1, s.user.1]);
+    // сверка не дошла до прав — неудача не забыта
+    rooms.fail_list.store(1, SeqCst);
+    assert!(backend::voice::reconcile(state).await.is_err());
+    sqlx::query("ALTER TABLE channel_overwrites RENAME TO broken").execute(&s.t.pool).await.unwrap();
+    backend::voice::reconcile(state).await.unwrap();
+    sqlx::query("ALTER TABLE broken RENAME TO channel_overwrites").execute(&s.t.pool).await.unwrap();
+    // и снова ошибка LiveKit — тоже
+    rooms.fail_sources.store(1, SeqCst);
+    backend::voice::reconcile(state).await.unwrap();
+    assert_eq!((done(), rooms.fail_sources.load(SeqCst)), (vec![s.owner.1], 0));
+    for _ in 0..2 {
+        backend::voice::reconcile(state).await.unwrap();
+        assert_eq!(done(), [s.owner.1, s.user.1], "повторён один раз, удачный — ни разу");
+    }
+    // вышел — повторять нечего, даже когда вернётся
+    fail(s.user.1, "PA_3").await;
+    set_listing(&[s.owner.1]);
+    backend::voice::reconcile(state).await.unwrap();
+    set_listing(&[s.owner.1, s.user.1]);
+    backend::voice::reconcile(state).await.unwrap();
+    assert_eq!(done().len(), 2);
+}
+
+/// База не ответила при проверке после входа — права применит следующая сверка.
+#[tokio::test]
+async fn reconcile_retries_after_db_error() {
+    let s = stage().await;
+    let (room, uid) = (s.room(s.voice), s.user.1);
+    let lock = s.t.state.inner.voice_locks.of(s.srv);
+    let turn = lock.lock().await;
+    hook(&s.t, "participant_joined", &room, &uid.to_string(), "PA_1").await;
+    sqlx::query("ALTER TABLE channel_overwrites RENAME TO broken").execute(&s.t.pool).await.unwrap();
+    drop(turn);
+    // очередь честная: раз блокировку получили мы, проверка после входа уже закончилась
+    drop(lock.lock().await);
+    assert!(s.t.rooms.sources().is_empty());
+    sqlx::query("ALTER TABLE broken RENAME TO channel_overwrites").execute(&s.t.pool).await.unwrap();
+    s.t.set_voice(&room, &[uid]).await;
+    assert_eq!(s.t.rooms.sources().len(), 1);
+    assert!(s.t.removed().is_empty());
+}
+
+/// Звонки в ЛС и групповые от прав серверов не зависят.
+#[tokio::test]
+async fn calls_are_not_refreshed() {
+    let s = stage().await;
+    for room in ["dm-900", "call-900"] {
+        backend::voice::joined(&s.t.state, room, s.user.1, "PA_1");
+    }
+    let room = s.room(s.voice);
+    hook(&s.t, "participant_joined", &room, &s.user.1.to_string(), "PA_2").await;
+    eventually("права в канале сервера применены", || !s.t.rooms.sources().is_empty()).await;
+    *s.t.rooms.listing.lock().unwrap() = ["dm-900", "call-900", &room].map(|r| (r.to_string(), vec![s.user.1.to_string()])).to_vec();
+    backend::voice::reconcile(&s.t.state).await.unwrap();
+    assert_eq!(s.t.rooms.sources().iter().map(|(r, ..)| r.clone()).collect::<Vec<_>>(), vec![room]);
+    assert!(s.t.removed().is_empty());
+    assert_eq!(s.t.state.inner.presence.roster("dm-900"), vec![s.user.1]);
+}
+
+/// LiveKit не отвечает: ответы и раскладки его не ждут, а в составе выкинутых уже нет.
+#[tokio::test]
+async fn hung_livekit_delays_nothing() {
+    let s = stage().await;
+    let second = s.channel("второй", "voice", None).await;
+    s.t.set_voice(&s.room(s.voice), &[s.owner.1, s.user.1]).await;
+    s.t.set_voice(&s.room(second), &[s.user.1, s.admin.1]).await;
+    s.t.rooms.hang_remove.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut st = Stream::open(&s.t, &s.owner.0).await;
+    let delete = async |uri: String| {
+        let call = s.status(&s.owner.0, Method::DELETE, &uri, None);
+        let code = tokio::time::timeout(std::time::Duration::from_secs(2), call).await;
+        assert_eq!(code, Ok(StatusCode::NO_CONTENT), "ответ не ждёт LiveKit: {uri}");
+    };
+    delete(format!("/channels/{second}")).await;
+    while !matches!(st.next().await, proto::ServerEvent::LayoutChanged { layout, .. } if layout.channels.iter().all(|c| c.id != second)) {}
+    assert!(s.t.state.inner.presence.roster(&s.room(second)).is_empty());
+
+    delete(format!("/servers/{}/members/{}", s.srv, s.user.1)).await;
+    while !matches!(st.next().await, proto::ServerEvent::LayoutChanged { .. }) {}
+    assert_eq!(s.rosters(&s.owner.0).await, vec![VoiceRoster { channel_id: s.voice, user_ids: vec![s.owner.1] }]);
+
+    delete(format!("/servers/{}", s.srv)).await;
+    while st.next().await != (proto::ServerEvent::ServerRemoved { server_id: s.srv }) {}
+    assert!(s.t.state.inner.presence.roster(&s.room(s.voice)).is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_keeps_everyone_on_db_error() {
+    let t = setup().await;
+    let (srv, owner, user, [(r1, c1), _]) = two_rooms(&t).await;
+    set_row(&t, Object::Channel(c1), AccessTarget::User(user.1), 0, perm::CONNECT).await;
+    sqlx::query("ALTER TABLE channel_overwrites RENAME TO broken").execute(&t.pool).await.unwrap();
+    backend::voice::reconcile(&t.state).await.unwrap();
+    access::changed(&t.state, srv).await;
+    assert_eq!(inside(&t, &r1).len(), 2);
+    assert!(t.removed().is_empty(), "сбой базы никого не выкидывает");
+    // вход при ошибке базы закрыт
+    hook(&t, "participant_joined", &r1, &owner.1.to_string(), "PA_5").await;
+    assert_eq!(t.removed(), vec![(r1.clone(), owner.1.to_string())]);
+    sqlx::query("ALTER TABLE broken RENAME TO channel_overwrites").execute(&t.pool).await.unwrap();
+    backend::voice::reconcile(&t.state).await.unwrap();
+    assert_eq!(t.removed().last(), Some(&(r1, user.1.to_string())), "следующая сверка проверила снова");
 }

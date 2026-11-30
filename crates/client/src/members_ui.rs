@@ -2,8 +2,9 @@
 //! Группы: в сети — по hoist-ролям («АДМИН — 1», по высшей такой роли человека), остальные — «В СЕТИ — N»;
 //! все не в сети — «НЕ В СЕТИ — N». Ник — цветом высшей роли с цветом.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Pos2, RichText, Sense, Stroke, Ui, pos2, vec2};
 use egui_phosphor::regular as ph;
@@ -27,13 +28,36 @@ pub struct Group {
     pub dim: bool,
 }
 
-/// Группы участников сервера: в сети / не в сети (по имени).
-pub fn groups(model: &Model, people: &People, server: i64) -> Vec<Group> {
-    group_members(model, server, |m| people.resolve(m.user.clone()).shown_name().to_lowercase())
+/// Кого показывать в списке справа: всех, только видящих открытый канал, или пока никого.
+#[derive(Default, Debug)]
+pub enum ViewersState {
+    /// Без фильтра: нет открытого канала сервера или старый бэкенд.
+    #[default]
+    All,
+    /// Список видящих ещё не пришёл (или канал уже не виден) — никого не показываем.
+    Loading,
+    Ready(HashSet<i64>),
+    Failed(String),
 }
 
-fn group_members(model: &Model, server: i64, name: impl Fn(&Member) -> String) -> Vec<Group> {
-    let list = model.members.get(&server).cloned().unwrap_or_default();
+impl ViewersState {
+    fn shows(&self, user: i64) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ready(set) => set.contains(&user),
+            Self::Loading | Self::Failed(_) => false,
+        }
+    }
+}
+
+/// Группы участников сервера: в сети / не в сети (по имени); только те, кого пускает `viewers`.
+pub fn groups(model: &Model, people: &People, server: i64, viewers: &ViewersState) -> Vec<Group> {
+    group_members(model, server, viewers, |m| people.resolve(m.user.clone()).shown_name().to_lowercase())
+}
+
+fn group_members(model: &Model, server: i64, viewers: &ViewersState, name: impl Fn(&Member) -> String) -> Vec<Group> {
+    // фильтр до копирования: счётчики и группы ниже считаются уже по отфильтрованным
+    let list: Vec<Member> = model.members.get(&server).map(|l| l.iter().filter(|m| viewers.shows(m.user.id)).cloned().collect()).unwrap_or_default();
     let me = model.me;
     let (mut on, mut off): (Vec<Member>, Vec<Member>) = list.into_iter().partition(|m| m.online || Some(m.user.id) == me);
     on.sort_by_key(&name);
@@ -60,6 +84,110 @@ fn group_members(model: &Model, server: i64, name: impl Fn(&Member) -> String) -
     out
 }
 
+/// Обновление списка видящих объединяет частые события: смена одной роли шлёт их пачкой.
+const VIEWERS_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Срок запроса после события: первый повод ставит срок, следующие его не сдвигают.
+fn viewers_deadline(pending: Option<Instant>, now: Instant) -> Instant {
+    pending.unwrap_or(now + VIEWERS_DEBOUNCE)
+}
+
+/// Канал, по которому фильтруется список: (канал, сервер). Старый бэкенд (нет `my_perms`) — без фильтра.
+fn viewers_key(ch: Option<&Channel>, supports_access: bool) -> Option<(i64, i64)> {
+    ch.filter(|_| supports_access).map(|c| (c.id, c.server_id))
+}
+
+/// Чем кончился запрос видящих.
+enum ViewersOutcome {
+    Ok(Vec<i64>),
+    /// 404: канал уже не виден — раскладка скоро уберёт его, повторять нечего.
+    Hidden,
+    Failed(String),
+}
+
+/// Состояние запросов видящих канал; без egui, чтобы проверять тестами.
+#[derive(Default)]
+struct Viewers {
+    key: Option<(i64, i64)>,
+    state: ViewersState,
+    /// Номер последнего запроса или смены канала: ответ с другим номером устарел.
+    req: u64,
+    in_flight: bool,
+    /// Срок следующего запроса.
+    pending: Option<Instant>,
+}
+
+impl Viewers {
+    fn set_key(&mut self, key: Option<(i64, i64)>, now: Instant) {
+        if key == self.key {
+            return;
+        }
+        self.key = key;
+        self.req += 1;
+        self.in_flight = false;
+        self.state = if key.is_some() { ViewersState::Loading } else { ViewersState::All };
+        self.pending = key.map(|_| now); // смена канала — сразу, без задержки
+    }
+
+    /// Событие, после которого список мог измениться.
+    fn dirty(&mut self, server: i64, now: Instant) {
+        if self.key.is_some_and(|(_, s)| s == server) {
+            self.pending = Some(viewers_deadline(self.pending, now));
+        }
+    }
+
+    fn dirty_any(&mut self, now: Instant) {
+        if self.key.is_some() {
+            self.pending = Some(viewers_deadline(self.pending, now));
+        }
+    }
+
+    fn retry(&mut self, now: Instant) {
+        if self.key.is_some() {
+            self.state = ViewersState::Loading;
+            self.pending = Some(now);
+        }
+    }
+
+    /// Пора слать запрос? Один за раз; событие во время запроса — ещё один после ответа.
+    fn due(&mut self, now: Instant) -> Option<(u64, i64)> {
+        let (channel, _) = self.key?;
+        if self.in_flight || self.pending.is_none_or(|t| t > now) {
+            return None;
+        }
+        self.pending = None;
+        self.in_flight = true;
+        self.req += 1;
+        Some((self.req, channel))
+    }
+
+    /// Через сколько проснуться, чтобы отправить отложенный запрос.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        if self.in_flight {
+            return None;
+        }
+        self.pending.map(|t| t.saturating_duration_since(now))
+    }
+
+    fn finish(&mut self, req: u64, out: ViewersOutcome) {
+        if req != self.req || self.key.is_none() {
+            return;
+        }
+        self.in_flight = false;
+        self.state = match out {
+            ViewersOutcome::Ok(ids) => ViewersState::Ready(ids.into_iter().collect()),
+            ViewersOutcome::Hidden => ViewersState::Loading,
+            ViewersOutcome::Failed(e) => ViewersState::Failed(e),
+        };
+    }
+
+    /// Смена аккаунта: всё забыть, запоздалые ответы отбросятся по номеру.
+    fn reset(&mut self) {
+        self.req += 1;
+        *self = Self { req: self.req, ..Self::default() };
+    }
+}
+
 /// Что нажали в карточке профиля.
 pub enum Act {
     Join(Channel),
@@ -71,6 +199,8 @@ enum Ev {
     Profile(i64, Result<UserProfile, String>),
     /// Ответ на выдачу/снятие роли из карточки.
     Roles(i64, Result<Member, String>),
+    /// Ответ «кто видит канал»: номер запроса и итог.
+    Viewers(u64, ViewersOutcome),
 }
 
 /// Открытая карточка: чей профиль, где, с какого сервера открыта (роль и баннер).
@@ -93,12 +223,13 @@ pub struct Members {
     rx: std_mpsc::Receiver<Ev>,
     profiles: HashMap<i64, Result<UserProfile, String>>,
     card: Option<Card>,
+    viewers: Viewers,
 }
 
 impl Members {
     pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context, api: Api) -> Self {
         let (tx, rx) = std_mpsc::channel();
-        Self { rt, ctx, api, tx, rx, profiles: HashMap::new(), card: None }
+        Self { rt, ctx, api, tx, rx, profiles: HashMap::new(), card: None, viewers: Viewers::default() }
     }
 
     pub fn set_api(&mut self, api: Api) {
@@ -108,11 +239,44 @@ impl Members {
         self.rx = rx;
         self.profiles.clear();
         self.card = None;
+        self.viewers.reset();
+    }
+
+    /// Канал, по которому фильтруется список справа (зовётся каждый кадр, пока панель видна); `None` — все участники.
+    /// Заодно отправляет отложенный запрос и просит перерисовку к его сроку.
+    pub fn set_channel(&mut self, ch: Option<&Channel>, supports_access: bool) {
+        let now = Instant::now();
+        self.viewers.set_key(viewers_key(ch, supports_access), now);
+        if let Some((req, channel)) = self.viewers.due(now) {
+            let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), self.ctx.clone());
+            self.rt.spawn(async move {
+                let out = match api.viewers(channel).await {
+                    Ok(ids) => ViewersOutcome::Ok(ids),
+                    Err(e) if e.code == "not_found" => ViewersOutcome::Hidden,
+                    Err(e) => ViewersOutcome::Failed(e.message),
+                };
+                let _ = tx.send(Ev::Viewers(req, out));
+                ctx.request_repaint();
+            });
+        } else if let Some(left) = self.viewers.wait(now) {
+            self.ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Сменилась раскладка, роли или состав сервера: перечитать видящих (события объединяются).
+    pub fn viewers_dirty(&mut self, server: i64) {
+        self.viewers.dirty(server, Instant::now());
+    }
+
+    /// Поток событий (пере)открылся — мог пропасть любой из поводов.
+    pub fn viewers_dirty_any(&mut self) {
+        self.viewers.dirty_any(Instant::now());
     }
 
     pub fn poll(&mut self, model: &mut Model) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                Ev::Viewers(req, out) => self.viewers.finish(req, out),
                 Ev::Profile(id, res) => {
                     self.profiles.insert(id, res);
                 }
@@ -177,7 +341,34 @@ impl Members {
     pub fn panel(&mut self, ui: &mut Ui, model: &Model, people: &People, server: i64, speaking: &[i64]) {
         let p = t::p();
         ui.add_space(12.0);
-        for g in groups(model, people, server) {
+        // состояние на время рисования забираем, чтобы клик по человеку мог менять `self`
+        let state = std::mem::take(&mut self.viewers.state);
+        let groups = groups(model, people, server, &state);
+        let mut retry = false;
+        match &state {
+            ViewersState::Loading => {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| kit::spinner(ui, 18.0));
+            }
+            ViewersState::Failed(e) => {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(WIDTH - 28.0);
+                        ui.label(RichText::new(format!("Не удалось загрузить список: {e}")).size(12.5).color(p.danger_text));
+                        ui.add_space(4.0);
+                        retry = kit::button(ui, ButtonKind::Secondary, "Повторить", None).clicked();
+                    });
+                });
+            }
+            ViewersState::All | ViewersState::Ready(_) => {}
+        }
+        self.viewers.state = state;
+        if retry {
+            self.viewers.retry(Instant::now());
+            self.ctx.request_repaint();
+        }
+        for g in groups {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
@@ -311,7 +502,7 @@ impl Members {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("{}  в голосе · {} · {}", ph::SPEAKER_HIGH, c.name, s.name)).size(12.5).color(p.text_muted));
                             });
-                            if my_voice != Some(c.id) && uid != me && model.has_perm(c.server_id, proto::perm::CONNECT) && kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", CARD_W - 32.0, true).clicked() {
+                            if my_voice != Some(c.id) && uid != me && model.can_connect(c) && kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", CARD_W - 32.0, true).clicked() {
                                 act = Some(Act::Join(c.clone()));
                             }
                         }
@@ -377,7 +568,7 @@ mod tests {
     use super::*;
 
     fn ch(name: &str) -> Channel {
-        Channel { id: 1, name: name.into(), kind: proto::ChannelKind::Voice, server_id: 1, category_id: None, position: 0, user_limit: None }
+        Channel { id: 1, name: name.into(), kind: proto::ChannelKind::Voice, server_id: 1, category_id: None, position: 0, user_limit: None, my_perms: None, private: false, synced: false }
     }
 
     fn role(id: i64, name: &str, position: i32, color: Option<u32>, hoist: bool) -> proto::Role {
@@ -417,7 +608,7 @@ mod tests {
             member(1, "alice", vec![4], true),       // основатель
             member(6, "fred", vec![4], false),       // не в сети — в «не в сети»
         ]);
-        let g = group_members(&m, 1, |mb| mb.user.name.clone());
+        let g = group_members(&m, 1, &ViewersState::All, |mb| mb.user.name.clone());
         assert_eq!(shape(&g), vec![
             ("ОСНОВАТЕЛИ — 2".to_string(), vec![1, 2]),
             ("МОДЕРАТОРЫ — 1".to_string(), vec![3]),
@@ -432,7 +623,7 @@ mod tests {
     #[test]
     fn offline_never_in_role_group() {
         let m = model(vec![member(1, "alice", vec![4], false), member(2, "bob", vec![3], false)]);
-        let g = group_members(&m, 1, |mb| mb.user.name.clone());
+        let g = group_members(&m, 1, &ViewersState::All, |mb| mb.user.name.clone());
         assert_eq!(shape(&g), vec![("НЕ В СЕТИ — 2".to_string(), vec![1, 2])]);
     }
 
@@ -444,4 +635,128 @@ mod tests {
         assert_eq!(sub_line(None, Some(&a), false), None);
         assert_eq!(sub_line(None, None, true), None);
     }
+    fn names(g: &[Group]) -> Vec<(String, Vec<i64>)> {
+        shape(g)
+    }
+
+    fn viewers_model() -> Model {
+        model(vec![
+            member(1, "alice", vec![4], true),
+            member(2, "bob", vec![4], true),
+            member(3, "carl", vec![], true),
+            member(4, "dan", vec![], false),
+            member(5, "eve", vec![], false),
+        ])
+    }
+
+    #[test]
+    fn groups_only_viewers() {
+        let m = viewers_model();
+        let v = ViewersState::Ready([2, 3, 5].into_iter().collect());
+        let g = group_members(&m, 1, &v, |mb| mb.user.name.clone());
+        // счётчики и группы — по отфильтрованным; пустая группа не показывается
+        assert_eq!(names(&g), vec![
+            ("ОСНОВАТЕЛИ — 1".to_string(), vec![2]),
+            ("В СЕТИ — 1".to_string(), vec![3]),
+            ("НЕ В СЕТИ — 1".to_string(), vec![5]),
+        ]);
+    }
+
+    #[test]
+    fn groups_all_for_old_backend() {
+        let m = viewers_model();
+        // у старого бэкенда нет my_perms — список не фильтруется и запрос не нужен
+        assert_eq!(viewers_key(Some(&ch("общий")), false), None);
+        let mut v = Viewers::default();
+        v.set_key(viewers_key(Some(&ch("общий")), false), Instant::now());
+        assert!(matches!(v.state, ViewersState::All));
+        assert!(v.due(Instant::now() + Duration::from_secs(5)).is_none(), "запроса нет");
+        let g = group_members(&m, 1, &v.state, |mb| mb.user.name.clone());
+        assert_eq!(g.iter().map(|g| g.members.len()).sum::<usize>(), 5);
+    }
+
+    #[test]
+    fn loading_shows_nobody() {
+        let m = viewers_model();
+        for v in [ViewersState::Loading, ViewersState::Failed("x".into())] {
+            assert!(group_members(&m, 1, &v, |mb| mb.user.name.clone()).is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_viewers_response_ignored() {
+        let t0 = Instant::now();
+        let mut v = Viewers::default();
+        v.set_key(Some((10, 1)), t0);
+        assert!(matches!(v.state, ViewersState::Loading));
+        let (old, ch) = v.due(t0).expect("запрос сразу при смене канала");
+        assert_eq!(ch, 10);
+        v.set_key(Some((11, 1)), t0); // канал сменили, пока ответ в пути
+        v.finish(old, ViewersOutcome::Ok(vec![1]));
+        assert!(matches!(v.state, ViewersState::Loading), "ответ про старый канал отброшен");
+        let (new, ch) = v.due(t0).expect("запрос для нового канала");
+        assert_eq!(ch, 11);
+        v.finish(new, ViewersOutcome::Ok(vec![2]));
+        assert!(matches!(&v.state, ViewersState::Ready(s) if s.contains(&2) && s.len() == 1));
+        // после смены аккаунта запоздалый ответ тоже отбрасывается
+        let (r, _) = {
+            v.dirty(1, t0);
+            v.due(t0 + Duration::from_secs(1)).unwrap()
+        };
+        v.reset();
+        v.finish(r, ViewersOutcome::Ok(vec![9]));
+        assert!(matches!(v.state, ViewersState::All));
+    }
+
+    #[test]
+    fn dirty_events_are_coalesced() {
+        let t0 = Instant::now();
+        // срок ставит первый повод, остальные его не сдвигают
+        let d1 = viewers_deadline(None, t0);
+        assert_eq!(d1, t0 + VIEWERS_DEBOUNCE);
+        assert_eq!(viewers_deadline(Some(d1), t0 + Duration::from_millis(100)), d1);
+
+        let mut v = Viewers::default();
+        v.set_key(Some((10, 1)), t0);
+        let (r, _) = v.due(t0).unwrap();
+        v.finish(r, ViewersOutcome::Ok(vec![1]));
+        for ms in [0, 30, 60, 90] {
+            v.dirty(1, t0 + Duration::from_millis(ms)); // всплеск событий одной смены роли
+        }
+        v.dirty(2, t0); // чужой сервер — ничего
+        assert!(v.due(t0 + Duration::from_millis(100)).is_none(), "ждём 250 мс");
+        let (r2, _) = v.due(t0 + Duration::from_millis(260)).expect("один запрос");
+        assert!(v.due(t0 + Duration::from_secs(5)).is_none(), "запрос в пути — второй не шлём");
+        // событие, пока запрос в пути → ровно один повторный после ответа
+        v.dirty(1, t0 + Duration::from_millis(300));
+        v.dirty(1, t0 + Duration::from_millis(310));
+        assert!(v.due(t0 + Duration::from_secs(5)).is_none());
+        v.finish(r2, ViewersOutcome::Ok(vec![1]));
+        assert!(v.due(t0 + Duration::from_secs(5)).is_some());
+        assert!(v.due(t0 + Duration::from_secs(9)).is_none());
+    }
+
+    #[test]
+    fn viewers_failure_and_hidden() {
+        let t0 = Instant::now();
+        let mut v = Viewers::default();
+        v.set_key(Some((10, 1)), t0);
+        let (r, _) = v.due(t0).unwrap();
+        v.finish(r, ViewersOutcome::Ok(vec![1]));
+        // фоновое обновление: до ответа список остаётся
+        v.dirty(1, t0);
+        let (r, _) = v.due(t0 + Duration::from_secs(1)).unwrap();
+        assert!(matches!(v.state, ViewersState::Ready(_)));
+        v.finish(r, ViewersOutcome::Failed("сеть".into()));
+        assert!(matches!(&v.state, ViewersState::Failed(e) if e == "сеть"));
+        // «Повторить»
+        v.retry(t0);
+        assert!(matches!(v.state, ViewersState::Loading));
+        let (r, _) = v.due(t0 + Duration::from_secs(1)).unwrap();
+        // 404 — канал не виден: ничего не показываем и не повторяем
+        v.finish(r, ViewersOutcome::Hidden);
+        assert!(matches!(v.state, ViewersState::Loading));
+        assert!(v.due(t0 + Duration::from_secs(30)).is_none());
+    }
+
 }

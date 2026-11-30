@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post, put},
 };
 use proto::{
     AuthResponse, HealthResponse, LoginRequest, RegisterRequest, User, limits,
@@ -10,7 +10,7 @@ use proto::{
 use tower_http::{services::ServeDir, trace::TraceLayer};
 
 use crate::{
-    AppState, SESSION_TTL, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, servers, voice,
+    AppState, SESSION_TTL, access_api::{self, CATEGORY, CHANNEL}, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, servers, voice,
     db::{self},
     error::{AppError, AppResult},
     extract::{ApiJson, AuthUser, ClientIp},
@@ -54,6 +54,14 @@ pub fn router(state: AppState) -> Router {
         .route("/channels/{id}", axum::routing::patch(channels::update).delete(channels::delete))
         .route("/channels/{id}/join", post(channels::join))
         .route("/channels/{id}/summon", post(channels::summon))
+        .route("/channels/{id}/viewers", get(channels::viewers))
+        .route("/channels/{id}/access", get(access_api::get::<CHANNEL>))
+        .route("/channels/{id}/access/sync", post(access_api::sync))
+        .route("/channels/{id}/access/{kind}/{target}", patch(access_api::patch::<CHANNEL>).delete(access_api::delete::<CHANNEL>))
+        .route("/channels/{id}/private", put(access_api::private::<CHANNEL>))
+        .route("/categories/{id}/access", get(access_api::get::<CATEGORY>))
+        .route("/categories/{id}/access/{kind}/{target}", patch(access_api::patch::<CATEGORY>).delete(access_api::delete::<CATEGORY>))
+        .route("/categories/{id}/private", put(access_api::private::<CATEGORY>))
         .route("/me/activity", axum::routing::put(profile::put_activity))
         .route("/users/{id}", get(profile::profile))
         .route("/servers/{id}/channels", get(channels::list).post(channels::create))
@@ -223,12 +231,8 @@ async fn register(
         .bind(now())
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
+    invites::commit_join(&state, tx, server_id, id).await?;
     tracing::info!(user_id = id, %name, server_id, "registered by invite");
-    // Пользователь уже создан: сбой рассылки не должен превращать успех в 500.
-    if let Err(e) = invites::announce_join(&state, server_id, id).await {
-        tracing::warn!(user_id = id, server_id, "announce_join после регистрации: {e:?}");
-    }
 
     let resp = new_session(
         &state,

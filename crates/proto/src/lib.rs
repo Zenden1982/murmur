@@ -77,6 +77,8 @@ pub mod limits {
     pub const CALL_RING_SECS: u64 = 45;
     /// Сколько человек (включая звонящих) в групповом звонке.
     pub const GROUP_CALL_MAX: usize = 8;
+    /// Строк прав (ролей и людей) на один канал или категорию.
+    pub const OVERWRITES_MAX: usize = 100;
 }
 
 /// Права на сервере — битовая маска (`Role::permissions`).
@@ -104,10 +106,69 @@ pub mod perm {
     pub const SPEAK: u32 = 8192;
     pub const CAMERA: u32 = 16384;
     pub const STREAM: u32 = 32768;
-    pub const ALL: u32 = 0xFFFF;
+    /// Видеть каналы (на сервере) / видеть канал (в правах канала).
+    pub const VIEW_CHANNEL: u32 = 65536;
+    /// Читать историю сообщений канала.
+    pub const READ_HISTORY: u32 = 131072;
+    pub const ALL: u32 = 0x3FFFF;
     /// Права @everyone по умолчанию.
     pub const EVERYONE_DEFAULT: u32 =
-        INVITE | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | CONNECT | SPEAK | CAMERA | STREAM;
+        INVITE | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | CONNECT | SPEAK | CAMERA | STREAM | VIEW_CHANNEL | READ_HISTORY;
+
+    /// Биты, настраиваемые в любом канале и категории.
+    pub const CHANNEL_COMMON: u32 = VIEW_CHANNEL | MANAGE_CHANNELS | MANAGE_ROLES;
+    /// Только в текстовом канале (без общих).
+    pub const CHANNEL_TEXT: u32 = READ_HISTORY | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | MANAGE_MESSAGES;
+    /// Только в голосовом канале (без общих).
+    pub const CHANNEL_VOICE: u32 = CONNECT | SPEAK | CAMERA | STREAM;
+    /// Всё, что настраивается в категории.
+    pub const CATEGORY_BITS: u32 = CHANNEL_COMMON | CHANNEL_TEXT | CHANNEL_VOICE;
+
+    /// Биты, которые настраиваются в канале этого типа.
+    pub fn channel_bits(kind: super::ChannelKind) -> u32 {
+        CHANNEL_COMMON
+            | match kind {
+                super::ChannelKind::Text => CHANNEL_TEXT,
+                super::ChannelKind::Voice => CHANNEL_VOICE,
+            }
+    }
+
+    /// Строка прав канала или категории: что разрешить и что запретить (маски не пересекаются).
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct Overwrite {
+        pub allow: u32,
+        pub deny: u32,
+    }
+
+    /// Права человека в канале. `base` — результат [`effective`]; `bits` — биты, которые строки канала вправе менять
+    /// (остальные биты сервера проходят как есть). Порядок: @everyone канала, все роли разом (allow важнее deny), сам человек;
+    /// затем неявные правила. ADMINISTRATOR в основе — сразу [`ALL`].
+    pub fn in_channel(
+        base: u32,
+        bits: u32,
+        everyone: Overwrite,
+        roles: impl IntoIterator<Item = Overwrite>,
+        member: Overwrite,
+    ) -> u32 {
+        if has(base, ADMINISTRATOR) {
+            return ALL;
+        }
+        let apply = |p: u32, o: Overwrite| (p & !(o.deny & bits)) | (o.allow & bits);
+        let mut p = apply(base, everyone);
+        let merged = roles.into_iter().fold(Overwrite::default(), |a, r| Overwrite { allow: a.allow | r.allow, deny: a.deny | r.deny });
+        p = apply(p, merged);
+        p = apply(p, member);
+        if !has(p, VIEW_CHANNEL) {
+            return 0;
+        }
+        if !has(p, CONNECT) {
+            p &= !(SPEAK | CAMERA | STREAM);
+        }
+        if !has(p, SEND_MESSAGES) {
+            p &= !ATTACH_FILES;
+        }
+        p
+    }
 
     pub fn has(perms: u32, p: u32) -> bool {
         perms & p == p
@@ -468,6 +529,12 @@ pub struct Category {
     pub id: i64,
     pub name: String,
     pub position: i32,
+    /// Права человека в категории (`None` — старый бэкенд: считать по правам сервера).
+    #[serde(default)]
+    pub my_perms: Option<u32>,
+    /// Замок: у человека с одним @everyone нет «Видеть канал».
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +645,61 @@ pub struct UpdateChannelRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CategoryRequest {
     pub name: String,
+    /// Создать закрытой; при переименовании не учитывается.
+    #[serde(default)]
+    pub private: bool,
+}
+
+/// Кому относится строка прав канала или категории.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
+pub enum AccessTarget {
+    Role(i64),
+    User(i64),
+}
+
+/// Строка прав в ответе `access`; `user` — у строк людей (в том числе ушедших).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessOverwrite {
+    pub target: AccessTarget,
+    pub allow: u32,
+    pub deny: u32,
+    #[serde(default)]
+    pub user: Option<PublicUser>,
+}
+
+/// `GET /channels/{id}/access`, `GET /categories/{id}/access` и результат любой правки доступа.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessInfo {
+    /// Замок: у человека с одним @everyone нет «Видеть канал».
+    #[serde(default)]
+    pub private: bool,
+    /// Переключатель: у @everyone явный запрет «Видеть канал».
+    #[serde(default)]
+    pub private_set: bool,
+    /// Права канала меняются вместе с категорией (у категории всегда false).
+    #[serde(default)]
+    pub synced: bool,
+    #[serde(default)]
+    pub overwrites: Vec<AccessOverwrite>,
+}
+
+/// `PATCH …/access/{role|user}/{id}`: меняются только указанные биты; маски не пересекаются.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessPatch {
+    #[serde(default)]
+    pub allow: u32,
+    #[serde(default)]
+    pub deny: u32,
+    /// Сбросить в «как на сервере».
+    #[serde(default)]
+    pub clear: u32,
+}
+
+/// `PUT …/private`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateRequest {
+    pub private: bool,
 }
 
 /// Новый порядок: категории сверху вниз и каналы сверху вниз (с категорией каждого).
@@ -689,6 +811,15 @@ pub struct Channel {
     /// Только у голосовых.
     #[serde(default)]
     pub user_limit: Option<u32>,
+    /// Права человека в канале (`None` — старый бэкенд: считать по правам сервера).
+    #[serde(default)]
+    pub my_perms: Option<u32>,
+    /// Замок: у человека с одним @everyone нет «Видеть канал».
+    #[serde(default)]
+    pub private: bool,
+    /// Права канала меняются вместе с категорией.
+    #[serde(default)]
+    pub synced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,6 +830,9 @@ pub struct CreateChannelRequest {
     pub category_id: Option<i64>,
     #[serde(default)]
     pub user_limit: Option<u32>,
+    /// Создать закрытым (@everyone без «Видеть канал»).
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1055,6 +1189,9 @@ mod tests {
             category_id: None,
             position: 0,
             user_limit: None,
+            my_perms: None,
+            private: false,
+            synced: false,
         };
         let s = serde_json::to_string(&c).unwrap();
         assert!(s.contains(r#""kind":"voice""#), "{s}");
@@ -1223,7 +1360,89 @@ mod tests {
 
     #[test]
     fn everyone_default_value() {
-        assert_eq!(perm::EVERYONE_DEFAULT, 65025);
+        assert_eq!(perm::EVERYONE_DEFAULT, 65025 | 196608);
+    }
+
+    #[test]
+    fn stage2_bits() {
+        assert_eq!(perm::ALL, 0x3FFFF);
+        assert_eq!(perm::EVERYONE_DEFAULT, 65025 | 196608);
+        assert_eq!(perm::VIEW_CHANNEL, 65536);
+        assert_eq!(perm::READ_HISTORY, 131072);
+    }
+
+    fn ov(allow: u32, deny: u32) -> perm::Overwrite {
+        perm::Overwrite { allow, deny }
+    }
+
+    const NONE: perm::Overwrite = perm::Overwrite { allow: 0, deny: 0 };
+    const TEXT_ALL: u32 = perm::VIEW_CHANNEL | perm::READ_HISTORY | perm::SEND_MESSAGES | perm::ATTACH_FILES | perm::CONNECT;
+
+    #[test]
+    fn in_channel_order() {
+        let bits = perm::channel_bits(ChannelKind::Text);
+        let base = TEXT_ALL;
+        let send = |e, r: Vec<perm::Overwrite>, m| perm::has(perm::in_channel(base, bits, e, r, m), perm::SEND_MESSAGES);
+        assert!(send(ov(0, perm::SEND_MESSAGES), vec![ov(perm::SEND_MESSAGES, 0)], NONE), "роль разрешает после запрета @everyone");
+        assert!(send(NONE, vec![ov(0, perm::SEND_MESSAGES), ov(perm::SEND_MESSAGES, 0)], NONE), "allow любой роли важнее deny другой");
+        assert!(!send(NONE, vec![ov(perm::SEND_MESSAGES, 0)], ov(0, perm::SEND_MESSAGES)), "личный запрет после allow роли");
+        assert!(send(NONE, vec![ov(0, perm::SEND_MESSAGES)], ov(perm::SEND_MESSAGES, 0)), "личное разрешение после deny роли");
+    }
+
+    #[test]
+    fn in_channel_admin_ignores_denies() {
+        let bits = perm::channel_bits(ChannelKind::Text);
+        let d = ov(0, perm::VIEW_CHANNEL);
+        assert_eq!(perm::in_channel(perm::ALL, bits, d, [d], d), perm::ALL);
+    }
+
+    #[test]
+    fn in_channel_admin_role_without_bit_is_limited() {
+        let bits = perm::channel_bits(ChannelKind::Text);
+        let d = ov(0, perm::VIEW_CHANNEL);
+        assert_eq!(perm::in_channel(perm::ALL & !perm::ADMINISTRATOR, bits, d, [d], d), 0);
+    }
+
+    #[test]
+    fn in_channel_implicit() {
+        let bits = perm::channel_bits(ChannelKind::Voice);
+        let all = perm::ALL & !perm::ADMINISTRATOR;
+        assert_eq!(perm::in_channel(all & !perm::VIEW_CHANNEL, bits, NONE, [], NONE), 0);
+        let r = perm::in_channel(all & !perm::CONNECT, bits, NONE, [], NONE);
+        assert_eq!(r & (perm::SPEAK | perm::CAMERA | perm::STREAM), 0);
+        let r = perm::in_channel(all & !perm::SEND_MESSAGES, perm::channel_bits(ChannelKind::Text), NONE, [], NONE);
+        assert_eq!(r & perm::ATTACH_FILES, 0);
+        assert!(perm::has(r, perm::VIEW_CHANNEL));
+    }
+
+    #[test]
+    fn in_channel_masks_foreign_bits() {
+        let bits = perm::channel_bits(ChannelKind::Voice);
+        let r = perm::in_channel(TEXT_ALL, bits, ov(0, perm::SEND_MESSAGES), [ov(0, perm::SEND_MESSAGES)], ov(0, perm::SEND_MESSAGES));
+        assert!(perm::has(r, perm::SEND_MESSAGES), "deny текста не действует в голосовом канале");
+        assert_eq!(perm::CATEGORY_BITS, perm::channel_bits(ChannelKind::Text) | perm::channel_bits(ChannelKind::Voice));
+    }
+
+    #[test]
+    fn old_channel_json_parses() {
+        let c: Channel = serde_json::from_str(r#"{"id":1,"name":"a","kind":"text"}"#).unwrap();
+        assert_eq!((c.my_perms, c.private, c.synced), (None, false, false));
+        let c: Category = serde_json::from_str(r#"{"id":1,"name":"a","position":0}"#).unwrap();
+        assert_eq!((c.my_perms, c.private), (None, false));
+        let r: CreateChannelRequest = serde_json::from_str(r#"{"name":"a","kind":"voice"}"#).unwrap();
+        assert!(!r.private);
+        let r: CategoryRequest = serde_json::from_str(r#"{"name":"a"}"#).unwrap();
+        assert!(!r.private);
+    }
+
+    #[test]
+    fn access_target_json() {
+        assert_eq!(serde_json::to_string(&AccessTarget::Role(5)).unwrap(), r#"{"type":"role","id":5}"#);
+        assert_eq!(serde_json::to_string(&AccessTarget::User(7)).unwrap(), r#"{"type":"user","id":7}"#);
+        let t: AccessTarget = serde_json::from_str(r#"{"type":"user","id":7}"#).unwrap();
+        assert_eq!(t, AccessTarget::User(7));
+        let p: AccessPatch = serde_json::from_str(r#"{"allow":1}"#).unwrap();
+        assert_eq!((p.allow, p.deny, p.clear), (1, 0, 0));
     }
 
     #[test]
@@ -1241,8 +1460,8 @@ mod tests {
         let user = PublicUser { id: 2, name: "okabe".into(), display_name: Some("Окабэ".into()), avatar: None };
         let role = Role { id: 1, name: "Участник".into(), position: 0, permissions: perm::INVITE, ..Default::default() };
         let server = Server { id: 3, name: "Лаборатория".into(), icon: None, owner_id: 2, roles: vec![role.clone()], my_role_id: 1, my_role_ids: vec![1], description: None, banner: None, banner_image: None, color: None };
-        let ch = Channel { id: 5, name: "General".into(), kind: ChannelKind::Voice, server_id: 3, category_id: Some(4), position: 1, user_limit: Some(5) };
-        let layout = ChannelLayout { categories: vec![Category { id: 4, name: "Голос".into(), position: 0 }], channels: vec![ch] };
+        let ch = Channel { id: 5, name: "General".into(), kind: ChannelKind::Voice, server_id: 3, category_id: Some(4), position: 1, user_limit: Some(5), my_perms: None, private: false, synced: false };
+        let layout = ChannelLayout { categories: vec![Category { id: 4, name: "Голос".into(), position: 0, my_perms: None, private: false }], channels: vec![ch] };
         roundtrip(ServerEvent::ServerUpserted { server }, "server_upserted");
         roundtrip(ServerEvent::ServerRemoved { server_id: 3 }, "server_removed");
         roundtrip(ServerEvent::MemberUpserted { server_id: 3, member: Member { user: user.clone(), role_id: 1, role_ids: vec![1], online: false, activity: None } }, "member_upserted");
@@ -1273,7 +1492,7 @@ mod tests {
     fn perm_has() {
         assert!(perm::has(perm::ALL, perm::BAN));
         assert!(!perm::has(perm::INVITE, perm::KICK));
-        assert_eq!(perm::ALL, 0xFFFF);
+        assert_eq!(perm::ALL, 0x3FFFF);
     }
 
     #[test]

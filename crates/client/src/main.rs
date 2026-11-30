@@ -10,6 +10,9 @@ mod audio_exclude_ui;
 mod app;
 mod autosave;
 mod camera;
+mod channel_access_ui;
+#[cfg(debug_assertions)]
+mod channel_demo;
 mod channels_ui;
 mod chat;
 #[cfg(windows)]

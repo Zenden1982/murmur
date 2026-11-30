@@ -12,7 +12,7 @@ use proto::{
 };
 
 use crate::{
-    AppState,
+    AppState, access,
     error::{AppError, AppResult},
     events::{Audience, publish},
     extract::{ApiJson, AuthUser},
@@ -48,18 +48,12 @@ pub(crate) async fn roles_of(db: &sqlx::SqlitePool, server_id: i64) -> AppResult
     .bind(server_id)
     .fetch_all(db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, name, position, perms, color, hoist, is_everyone)| Role {
-            id,
-            name,
-            position,
-            permissions: perms as u32,
-            color: color.map(|c| c as u32),
-            hoist,
-            is_everyone,
+    rows.into_iter()
+        .map(|(id, name, position, perms, color, hoist, is_everyone)| {
+            let permissions = p::mask(perms, id)?;
+            Ok(Role { id, name, position, permissions, color: color.map(|c| c as u32), hoist, is_everyone })
         })
-        .collect())
+        .collect()
 }
 
 /// `role_id` человека на проводе (для клиентов ≤0.4.9, которые считают права по одной роли): у владельца — высшая
@@ -139,6 +133,33 @@ pub(crate) async fn publish_member(state: &AppState, server_id: i64, user_id: i6
     Ok(())
 }
 
+/// Записать изменение ролей, прав или владельца: сервер — каждому, `changed` — участники с новыми ролями, затем
+/// пересчёт доступа. Сбой рассылки — лог и Resync участникам, запрос успешен: изменение уже записано.
+pub(crate) async fn commit_roles(
+    state: &AppState,
+    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    server_id: i64,
+    changed: Vec<i64>,
+) -> AppResult<()> {
+    let st = state.clone();
+    let publish_all = async move {
+        let sent: AppResult<()> = async {
+            publish_server(&st, server_id).await?;
+            for uid in changed {
+                publish_member(&st, server_id, uid).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = sent {
+            tracing::error!(server_id, error = ?e, "не удалось разослать изменение ролей");
+            publish(&st, Audience::Server(server_id), ServerEvent::Resync);
+        }
+        Ok(())
+    };
+    access::commit(state, tx, vec![server_id], publish_all).await
+}
+
 /// Новый сервер: стандартные роли, владелец (только @everyone — права ему даёт owner_id); `default_channels` — «general» (текст) и «General» (голос).
 pub(crate) async fn insert_server(
     conn: &mut sqlx::SqliteConnection,
@@ -205,10 +226,14 @@ pub async fn create(
     }
     let mut tx = state.inner.db.begin().await?;
     let sid = insert_server(&mut tx, &name, user.id, true).await?;
-    tx.commit().await?;
+    let st = state.clone();
+    let announce = async move {
+        let server = server_for(&st.inner.db, sid, user.id).await?;
+        publish(&st, Audience::User(user.id), ServerEvent::ServerUpserted { server: server.clone() });
+        Ok(server)
+    };
+    let server = access::commit(&state, tx, vec![sid], announce).await?;
     tracing::info!(server_id = sid, user_id = user.id, "server created");
-    let server = server_for(&state.inner.db, sid, user.id).await?;
-    publish(&state, Audience::User(user.id), ServerEvent::ServerUpserted { server: server.clone() });
     Ok((StatusCode::CREATED, Json(server)))
 }
 
@@ -338,10 +363,14 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser, Path(id): Pat
         sqlx::query_as("SELECT icon_key, banner_key FROM servers WHERE id = ?").bind(id).fetch_one(db).await?;
     keys.extend(icon);
     keys.extend(banner);
-    for roster in state.inner.presence.of_server(id) {
-        voice::clear_room(&state, &voice::room_name(id, roster.channel_id)).await;
-    }
+    let channels: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id = ?").bind(id).fetch_all(db).await?;
     sqlx::query("DELETE FROM servers WHERE id = ?").bind(id).execute(db).await?;
+    // после удаления: кто войдёт позже, того выкинет проверка после входа
+    let people = state.inner.presence.people_of(id);
+    voice::remove_in_background(&state, people.into_iter().map(|(room, _, uid)| (room, uid)).collect());
+    for ch in channels {
+        state.inner.live_grants.drop_channel(ch);
+    }
     crate::chat::remove_files(&state, &keys).await;
     tracing::info!(server_id = id, user_id = user.id, "server deleted");
     publish(&state, Audience::Users(members), ServerEvent::ServerRemoved { server_id: id });
@@ -355,20 +384,17 @@ pub async fn transfer(
     Path(id): Path<i64>,
     ApiJson(req): ApiJson<TransferRequest>,
 ) -> AppResult<Json<Server>> {
-    let me = me_on(&state, id, &user).await?;
-    me.require_owner()?;
+    // Проверки и запись — одной транзакцией: иначе наследник мог бы выйти между ними и стать владельцем не участником.
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    p::member_in(&mut tx, id, user.id).await?.require_owner()?;
     if req.user_id == user.id {
         return Err(AppError::BadRequest("вы уже владелец".into()));
     }
-    let heir = p::member(&state.inner.db, id, req.user_id).await?;
-    sqlx::query("UPDATE servers SET owner_id = ? WHERE id = ?").bind(heir.user_id).bind(id).execute(&state.inner.db).await?;
+    let heir = p::member_in(&mut tx, id, req.user_id).await?;
+    sqlx::query("UPDATE servers SET owner_id = ? WHERE id = ?").bind(heir.user_id).bind(id).execute(&mut *tx).await?;
+    // Доступ и права в голосе: у нового владельца — все, у прежнего — по его ролям.
+    commit_roles(&state, tx, id, vec![heir.user_id, user.id]).await?;
     tracing::info!(server_id = id, from = user.id, to = heir.user_id, "ownership transferred");
-    publish_server(&state, id).await?;
-    publish_member(&state, id, heir.user_id).await?;
-    publish_member(&state, id, user.id).await?;
-    // Права в голосе: у нового владельца — все, у прежнего — по его ролям.
-    voice::refresh_member(&state, id, heir.user_id).await;
-    voice::refresh_member(&state, id, user.id).await;
     Ok(Json(server_for(&state.inner.db, id, user.id).await?))
 }
 
@@ -419,46 +445,56 @@ pub async fn members(State(state): State<AppState>, user: AuthUser, Path(id): Pa
     ))
 }
 
-/// Убрать человека с сервера (выход, кик, бан): из голоса, из участников, события.
-pub(crate) async fn drop_member(state: &AppState, server_id: i64, user_id: i64) -> AppResult<()> {
-    voice::kick_from_server_voice(state, server_id, user_id).await;
-    sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
-        .bind(server_id)
-        .bind(user_id)
-        .execute(&state.inner.db)
-        .await?;
-    // Приглашения ушедшего (кик, бан, выход) больше не действуют.
+/// Убрать человека с сервера (выход, кик, бан). `tx` — начатая с правом записи: в ней вызывающий уже проверил права
+/// и записал бан. В ней же — строки прав, приглашения и само удаление: либо всё, либо ничего. После записи — события,
+/// голос (в фоне: LiveKit уходу и раскладкам не мешает) и пересчёт доступа.
+async fn drop_member(
+    state: &AppState,
+    mut tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    server_id: i64,
+    user_id: i64,
+) -> AppResult<()> {
+    access::clear_allow(&mut tx, server_id, user_id).await?;
+    // Приглашения ушедшего больше не действуют.
     sqlx::query("UPDATE invites SET revoked = 1 WHERE server_id = ? AND created_by = ?")
         .bind(server_id)
         .bind(user_id)
-        .execute(&state.inner.db)
+        .execute(&mut *tx)
         .await?;
-    publish(state, Audience::User(user_id), ServerEvent::ServerRemoved { server_id });
-    publish(state, Audience::Server(server_id), ServerEvent::MemberRemoved { server_id, user_id });
-    Ok(())
+    sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    let st = state.clone();
+    let finish = async move {
+        publish(&st, Audience::User(user_id), ServerEvent::ServerRemoved { server_id });
+        publish(&st, Audience::Server(server_id), ServerEvent::MemberRemoved { server_id, user_id });
+        let rooms = st.inner.presence.rooms_of(server_id, user_id);
+        voice::remove_in_background(&st, rooms.into_iter().map(|room| (room, user_id)).collect());
+        Ok(())
+    };
+    access::commit(state, tx, vec![server_id], finish).await
 }
 
 /// `DELETE /servers/{id}/members/@me` — выйти с сервера.
 pub async fn leave(State(state): State<AppState>, user: AuthUser, Path(id): Path<i64>) -> AppResult<StatusCode> {
-    let me = me_on(&state, id, &user).await?;
-    if me.is_owner {
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    if p::member_in(&mut tx, id, user.id).await?.is_owner {
         return Err(AppError::BadRequest("сначала передайте владение или удалите сервер".into()));
     }
-    drop_member(&state, id, user.id).await?;
+    drop_member(&state, tx, id, user.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------- роли и модерация
 
-/// Я и цель на сервере; действовать можно только над тем, чья позиция строго ниже моей.
-async fn me_and_target(state: &AppState, server_id: i64, user: &AuthUser, target: i64, need: u32) -> AppResult<(MemberCtx, MemberCtx)> {
-    let me = me_on(state, server_id, user).await?;
+/// Можно ли мне действовать над этим участником: нужно право `need`, а его позиция — строго ниже моей.
+async fn check_target(conn: &mut sqlx::SqliteConnection, server_id: i64, user: &AuthUser, target: i64, need: u32) -> AppResult<()> {
+    let me = p::member_in(conn, server_id, user.id).await?;
     me.require(need)?;
-    let t = p::member(&state.inner.db, server_id, target).await?;
-    if !me.can_act_on(&t) {
-        return Err(AppError::Forbidden);
-    }
-    Ok((me, t))
+    let t = p::member_in(conn, server_id, target).await?;
+    if me.can_act_on(&t) { Ok(()) } else { Err(AppError::Forbidden) }
 }
 
 /// `PUT /servers/{id}/members/{uid}/role` — одна роль (клиенты ≤0.4.9). Теперь ролей у человека несколько, и этот
@@ -470,15 +506,16 @@ pub async fn set_role(State(state): State<AppState>, user: AuthUser, Path((id, _
 
 /// `DELETE /servers/{id}/members/{uid}` — кик.
 pub async fn kick(State(state): State<AppState>, user: AuthUser, Path((id, uid)): Path<(i64, i64)>) -> AppResult<StatusCode> {
-    me_and_target(&state, id, &user, uid, perm::KICK).await?;
-    drop_member(&state, id, uid).await?;
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    check_target(&mut tx, id, &user, uid, perm::KICK).await?;
+    drop_member(&state, tx, id, uid).await?;
     tracing::info!(server_id = id, by = user.id, user_id = uid, "kicked");
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /servers/{id}/members/{uid}/disconnect` — выкинуть из голоса, оставив на сервере.
 pub async fn disconnect(State(state): State<AppState>, user: AuthUser, Path((id, uid)): Path<(i64, i64)>) -> AppResult<StatusCode> {
-    me_and_target(&state, id, &user, uid, perm::DISCONNECT).await?;
+    check_target(&mut *state.inner.db.acquire().await?, id, &user, uid, perm::DISCONNECT).await?;
     voice::kick_from_server_voice(&state, id, uid).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -508,7 +545,8 @@ pub async fn bans(State(state): State<AppState>, user: AuthUser, Path(id): Path<
 
 /// `POST /servers/{id}/bans` — бан: вылет с сервера и из голоса, вернуться нельзя.
 pub async fn ban(State(state): State<AppState>, user: AuthUser, Path(id): Path<i64>, ApiJson(req): ApiJson<BanRequest>) -> AppResult<StatusCode> {
-    me_and_target(&state, id, &user, req.user_id, perm::BAN).await?;
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    check_target(&mut tx, id, &user, req.user_id, perm::BAN).await?;
     let reason = req.reason.map(|r| r.trim().chars().take(200).collect::<String>()).filter(|r| !r.is_empty());
     sqlx::query("INSERT OR REPLACE INTO server_bans (server_id, user_id, by_user, reason, created_at) VALUES (?, ?, ?, ?, ?)")
         .bind(id)
@@ -516,9 +554,9 @@ pub async fn ban(State(state): State<AppState>, user: AuthUser, Path(id): Path<i
         .bind(user.id)
         .bind(reason)
         .bind(now())
-        .execute(&state.inner.db)
+        .execute(&mut *tx)
         .await?;
-    drop_member(&state, id, req.user_id).await?;
+    drop_member(&state, tx, id, req.user_id).await?;
     tracing::info!(server_id = id, by = user.id, user_id = req.user_id, "banned");
     Ok(StatusCode::NO_CONTENT)
 }

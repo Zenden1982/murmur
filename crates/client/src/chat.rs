@@ -1,7 +1,7 @@
 //! Текстовый чат (фаза 7, вариант A): история каналов с подгрузкой, новые сообщения в реальном времени (SSE),
 //! картинки — Ctrl+V, перетаскивание, кнопка. Всё сетевое — в tokio, результаты — в UI через канал.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use egui_phosphor::regular as ph;
 use proto::{Attachment, Channel, Message, PublicUser, SendMessageRequest, ServerEvent, limits};
 
 use crate::api::{Api, ApiError, ApiResult};
+use crate::model::Model;
 use crate::people::People;
 use crate::kit;
 use crate::theme as t;
@@ -32,6 +33,48 @@ const LOAD_OLDER_MARGIN: f32 = 400.0;
 /// Запас вокруг видимой области ленты, внутри которого строки ещё рисуются (подгрузка картинок до появления на экране).
 const CULL_MARGIN: f32 = 600.0;
 
+/// Сколько сообщений держать в канале, историю которого загрузить нельзя.
+const LIVE_MAX: usize = 500;
+/// Пустая лента такого канала: заголовок и пояснение.
+const LIVE_EMPTY: (&str, &str) = ("У вас нет права читать историю", "Новые сообщения появятся здесь");
+
+/// Права в открытом канале.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatRights {
+    pub send: bool,
+    /// Прикреплять свои файлы.
+    pub attach: bool,
+    /// Удалять чужие сообщения.
+    pub manage: bool,
+    /// Читать историю (без неё нельзя и ставить реакции).
+    pub history: bool,
+    /// Ставить эмодзи, которого под сообщением ещё нет.
+    pub new_reactions: bool,
+}
+
+impl ChatRights {
+    /// В ЛС можно всё, кроме удаления чужих сообщений.
+    pub fn of(model: &Model, ch: &Channel) -> Self {
+        use proto::perm;
+        if crate::dms::is_dm(ch) {
+            return Self { send: true, attach: true, manage: false, history: true, new_reactions: true };
+        }
+        let can = |p| model.can_in(ch, p);
+        Self {
+            send: can(perm::SEND_MESSAGES),
+            attach: can(perm::ATTACH_FILES),
+            manage: can(perm::MANAGE_MESSAGES),
+            history: can(perm::READ_HISTORY),
+            new_reactions: can(perm::ADD_REACTIONS),
+        }
+    }
+
+    /// Поставить реакцию: `exists` — такая под сообщением уже есть. Снять свою можно всегда.
+    fn can_react(self, exists: bool) -> bool {
+        self.history && (exists || self.new_reactions)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Latest,
@@ -47,16 +90,22 @@ struct Prepared {
     name: String,
 }
 
+/// Картинка вложения и, если это анимированный GIF, его байты.
+type LoadedImage = (ColorImage, Option<Arc<Vec<u8>>>);
+
+/// `generation` — поколение канала (у `Attach` — черновика) при запросе: если оно уже другое, ответ не возвращает то,
+/// что с тех пор убрали.
 enum Ev {
-    History { channel: i64, mode: Mode, res: ApiResult<Vec<Message>> },
-    Sent { channel: i64, local: u64, res: ApiResult<Message> },
+    History { channel: i64, generation: u64, mode: Mode, res: ApiResult<Vec<Message>> },
+    Sent { channel: i64, generation: u64, local: u64, res: ApiResult<Message> },
     Server(ServerEvent),
     Disconnected { reason: String, fatal: bool },
     /// Картинка вложения; для анимированного GIF — ещё и его байты (кадры декодируются по требованию).
-    Image { id: i64, res: Result<(ColorImage, Option<Arc<Vec<u8>>>), String> },
+    /// `req` — номер загрузки (см. `Img::Loading`).
+    Image { id: i64, req: u64, res: Result<LoadedImage, String> },
     /// Кадры анимированного GIF в размере показа.
     Anim { key: String, res: Result<(Vec<ColorImage>, Vec<u32>), String> },
-    Attach { channel: i64, res: Vec<Result<Prepared, String>> },
+    Attach { channel: i64, generation: u64, res: Vec<Result<Prepared, String>> },
     Notice(String),
     /// Ответ на удаление сообщения.
     Deleted { channel: i64, mid: i64, res: ApiResult<()> },
@@ -103,6 +152,8 @@ struct Log {
     last_content_h: f32,
     /// Сколько кадров лента уже показана (в первых кадрах прокрутка ещё не встала вниз — старое не грузим).
     shown_frames: u32,
+    /// Вложения удалённых сообщений: они ещё могут быть в памяти (и открыты на весь экран), пока канал не пропадёт.
+    deleted_attachments: Vec<i64>,
     /// Высоты уже нарисованных сообщений: невидимые за экраном строки не рисуем, а пропускаем на эту высоту.
     heights: std::collections::HashMap<i64, RowHeight>,
 }
@@ -153,7 +204,8 @@ fn gif_slot_ok(prev_visible: &[i64], id: i64, slots: usize) -> bool {
 }
 
 enum Img {
-    Loading,
+    /// Номер загрузки: ответ прежней (картинку с тех пор убрали) не подходит.
+    Loading(u64),
     Ready(TextureHandle),
     Failed(String),
 }
@@ -166,7 +218,19 @@ pub struct Chat {
     rx: std_mpsc::Receiver<Ev>,
     logs: HashMap<i64, Log>,
     drafts: HashMap<i64, Draft>,
+    /// Каналы без права читать историю (`Model::live_only`).
+    live_only: HashSet<i64>,
+    /// Ранние сообщения по каналам: раскладки ещё не загружены, и неизвестно, какие каналы без истории (до `end_early`).
+    early: Option<HashMap<i64, Vec<Message>>>,
+    /// Поколение канала: растёт, когда из него убирают загруженные сообщения.
+    generations: HashMap<i64, u64>,
+    /// Поколение черновика: растёт, только когда канал пропал (доступ к истории черновик не затрагивает).
+    draft_generations: HashMap<i64, u64>,
+    /// Канал, чьё поле ввода было на экране последним: открытая панель стикеров, эмодзи или GIF — его.
+    shown: Option<i64>,
     images: HashMap<i64, Img>,
+    /// Номер последней загрузки картинки.
+    image_req: u64,
     /// Бюджет текстур вложений (вытесняются давно не показанные; при показе загружаются заново).
     image_lru: crate::anim_img::Lru,
     stream: Option<tokio::task::JoinHandle<()>>,
@@ -183,19 +247,14 @@ pub struct Chat {
     paste_down: bool,
     /// Новые данные о людях из потока событий — забирает приложение (`take_users`).
     users_in: Vec<PublicUser>,
-    /// События серверов/каналов/голоса для модели (фаза 9.1); забирает App.
-    events_out: Vec<ServerEvent>,
     /// Высота нижней панели с полем ввода, измеренная в прошлом кадре (панель egui сама не сжимается).
     composer_h: f32,
     /// Мой id (своя реакция подсвечена).
     me_id: i64,
     /// Открыт выбор реакции для сообщения.
     react_menu: Option<i64>,
-    /// Можно удалять чужие сообщения в открытом канале (право MANAGE_MESSAGES; в ЛС — нет).
-    manage_messages: bool,
-    /// Права в открытом канале: писать (SEND_MESSAGES) и прикреплять свои файлы (ATTACH_FILES); в ЛС — всегда.
-    can_send: bool,
-    can_attach: bool,
+    /// Права в открытом канале.
+    rights: ChatRights,
     /// Цвета ников авторов на сервере (высшая роль с цветом); в ЛС — пусто.
     name_colors: HashMap<i64, Color32>,
     /// Канал сервера (не ЛС): ник без цветной роли рисуется нейтральным цветом, а не цветом аватара.
@@ -249,7 +308,13 @@ impl Chat {
             rx,
             logs: HashMap::new(),
             drafts: HashMap::new(),
+            live_only: HashSet::new(),
+            early: Some(HashMap::new()),
+            generations: HashMap::new(),
+            draft_generations: HashMap::new(),
+            shown: None,
             images: HashMap::new(),
+            image_req: 0,
             image_lru: crate::anim_img::Lru::new(IMAGE_TEXTURE_BUDGET),
             stream: None,
             online: false,
@@ -260,13 +325,10 @@ impl Chat {
             notice: None,
             paste_down: false,
             users_in: Vec::new(),
-            events_out: Vec::new(),
             composer_h: 64.0,
             me_id: 0,
             react_menu: None,
-            manage_messages: false,
-            can_send: true,
-            can_attach: true,
+            rights: ChatRights { send: true, attach: true, manage: false, history: true, new_reactions: true },
             name_colors: HashMap::new(),
             in_server: false,
             msg_menu: None,
@@ -379,6 +441,11 @@ impl Chat {
         self.rx = rx;
         self.logs.clear();
         self.drafts.clear();
+        self.live_only.clear();
+        self.early = Some(HashMap::new());
+        self.generations.clear();
+        self.draft_generations.clear();
+        self.shown = None;
         self.images.clear();
         self.image_lru.clear();
         self.gifs.clear();
@@ -389,8 +456,11 @@ impl Chat {
         self.stream_error = None;
         self.unauthorized = false;
         self.lightbox = None;
+        self.msg_menu = None;
+        self.delete_confirm = None;
+        self.react_menu = None;
+        self.react_picker = None;
         self.notice = None;
-        self.events_out.clear();
     }
 
     /// Поток событий: запустить, если ещё не идёт (вызывается каждый кадр главного экрана).
@@ -412,11 +482,6 @@ impl Chat {
         std::mem::take(&mut self.users_in)
     }
 
-    /// События для модели серверов (всё, кроме сообщений).
-    pub fn take_events(&mut self) -> Vec<ServerEvent> {
-        std::mem::take(&mut self.events_out)
-    }
-
     pub fn lightbox_open(&self) -> bool {
         self.lightbox.is_some()
     }
@@ -434,7 +499,19 @@ impl Chat {
         });
     }
 
+    fn generation(&self, channel: i64) -> u64 {
+        self.generations.get(&channel).copied().unwrap_or(0)
+    }
+
+    fn draft_generation(&self, channel: i64) -> u64 {
+        self.draft_generations.get(&channel).copied().unwrap_or(0)
+    }
+
     fn fetch(&mut self, channel: i64, mode: Mode) {
+        if self.live_only.contains(&channel) {
+            return;
+        }
+        let generation = self.generation(channel);
         let log = self.logs.entry(channel).or_default();
         let (before, after) = match mode {
             Mode::Latest => (None, None),
@@ -447,30 +524,191 @@ impl Chat {
             log.loading = true;
         }
         let api = self.api.clone();
-        self.spawn(async move { api.messages(channel, before, after).await }, move |res| Ev::History { channel, mode, res });
+        self.spawn(async move { api.messages(channel, before, after).await }, move |res| Ev::History { channel, generation, mode, res });
     }
 
-    /// Канал открыт в UI: загрузить историю, если её ещё нет.
+    /// Канал открыт в UI: загрузить историю, если её ещё нет (без права её читать загружать нечего).
     fn open(&mut self, channel: i64) {
         let log = self.logs.entry(channel).or_default();
-        if !log.loaded && !log.loading && log.error.is_none() {
+        if self.live_only.contains(&channel) {
+            log.loaded = true;
+            log.reached_start = true;
+        } else if !log.loaded && !log.loading && log.error.is_none() {
             self.fetch(channel, Mode::Latest);
         }
     }
 
+    /// Канал сейчас на экране: загрузить историю; панели у поля ввода теперь его.
+    fn show_channel(&mut self, channel: i64) {
+        self.shown = Some(channel);
+        self.open(channel);
+    }
+
+    // ------------------------------------------------------------ доступ к каналам
+
+    /// Каналы без права читать историю: запросов истории в них нет, хранятся только новые сообщения. Ранние сообщения
+    /// этих каналов переходят в ленты; они же возвращаются (для непрочитанных).
+    pub fn set_live_only(&mut self, ids: HashSet<i64>) -> Vec<Message> {
+        self.live_only = ids;
+        let early: Vec<Message> = match &mut self.early {
+            Some(early) => self.live_only.iter().filter_map(|id| early.remove(id)).flatten().collect(),
+            None => Vec::new(),
+        };
+        for m in &early {
+            self.store(m.clone());
+        }
+        early
+    }
+
+    /// Раскладки загружены: оставшиеся ранние сообщения не нужны — история их каналов загрузится при открытии.
+    pub fn end_early(&mut self) {
+        self.early = None;
+    }
+
+    /// Канал пропал: убрать ленту, отправляемое, черновик, вложения в памяти и всё, что по нему открыто.
+    pub fn forget_channel(&mut self, id: i64) {
+        self.reset_log(id);
+        self.logs.remove(&id);
+        self.drafts.remove(&id);
+        *self.draft_generations.entry(id).or_default() += 1;
+        // вместо этого канала откроется другой — следующий выбор отправился бы в него
+        if self.shown == Some(id) {
+            self.shown = None;
+            self.sticker_menu = false;
+            self.emoji_menu = false;
+            self.gif_menu = false;
+        }
+        if self.delete_confirm.as_ref().is_some_and(|(ch, _, _)| *ch == id) {
+            self.delete_confirm = None;
+        }
+        // поле ввода помнит текст черновика для отмены (Ctrl+Z)
+        self.ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(Id::new(("composer", id))));
+    }
+
+    /// Историю читать больше нельзя: убрать загруженное; черновик и отправляемое остаются.
+    pub fn clear_history(&mut self, id: i64) {
+        self.reset_log(id);
+    }
+
+    /// Историю снова можно читать: загрузить заново (неоткрытый канал загрузится при открытии).
+    pub fn reload_history(&mut self, id: i64) {
+        if self.reset_log(id) {
+            self.fetch(id, Mode::Latest);
+        }
+    }
+
+    /// Убрать сообщения канала и начать новое поколение: ответы на прежние запросы их не вернут. false — ленты не было.
+    fn reset_log(&mut self, channel: i64) -> bool {
+        *self.generations.entry(channel).or_default() += 1;
+        if let Some(early) = &mut self.early {
+            early.remove(&channel);
+        }
+        let Some(log) = self.logs.get_mut(&channel) else { return false };
+        let old = std::mem::take(log);
+        log.outbox = old.outbox;
+        self.forget_messages(&old.msgs);
+        self.drop_attachments(old.deleted_attachments);
+        true
+    }
+
+    /// Сообщений больше нет в ленте: закрыть их меню и окна, выгрузить их вложения.
+    fn forget_messages(&mut self, msgs: &[Message]) {
+        let has = |id: i64| msgs.iter().any(|m| m.id == id);
+        if self.msg_menu.is_some_and(|(id, _)| has(id)) {
+            self.msg_menu = None;
+        }
+        if self.delete_confirm.as_ref().is_some_and(|(_, id, _)| has(*id)) {
+            self.delete_confirm = None;
+        }
+        if self.react_menu.is_some_and(has) {
+            self.react_menu = None;
+        }
+        if self.react_picker.is_some_and(|(id, _)| has(id)) {
+            self.react_picker = None;
+        }
+        self.drop_attachments(msgs.iter().flat_map(|m| m.attachments.iter().map(|a| a.id)));
+    }
+
+    /// Выгрузить вложения (картинки, GIF и их кадры); начатые загрузки их не вернут.
+    fn drop_attachments(&mut self, ids: impl IntoIterator<Item = i64>) {
+        for id in ids {
+            let (key, frames) = (id.to_string(), format!("{id}@"));
+            self.images.remove(&id);
+            self.image_lru.retain(|k| k != key);
+            self.gifs.remove(&id);
+            self.anims.retain(|k, _| !k.starts_with(&frames));
+            self.anim_lru.retain(|k| !k.starts_with(&frames));
+            if self.lightbox == Some(id) {
+                self.lightbox = None;
+            }
+        }
+    }
+
+    /// Новое сообщение — в загруженную ленту. Неоткрытый канал его не хранит (загрузит при открытии), а канал без
+    /// истории — до `LIVE_MAX` последних: больше их взять неоткуда. Пока раскладки не загружены, такие каналы ещё
+    /// неизвестны, поэтому сообщения откладываются отдельно от лент: ЛС и обычные каналы это не затрагивает.
+    fn store(&mut self, message: Message) {
+        let channel = message.channel_id;
+        if self.live_only.contains(&channel) {
+            merge(&mut self.logs.entry(channel).or_default().msgs, vec![message]);
+            self.trim_live(channel);
+            return;
+        }
+        if let Some(early) = &mut self.early {
+            let list = early.entry(channel).or_default();
+            merge(list, vec![message.clone()]);
+            if list.len() > LIVE_MAX {
+                list.remove(0);
+            }
+        }
+        if let Some(log) = self.logs.get_mut(&channel)
+            && log.loaded
+        {
+            merge(&mut log.msgs, vec![message]);
+        }
+    }
+
+    /// Канал без истории: оставить последние `LIVE_MAX` сообщений, вложения остальных выгрузить.
+    fn trim_live(&mut self, channel: i64) {
+        if !self.live_only.contains(&channel) {
+            return;
+        }
+        let Some(log) = self.logs.get_mut(&channel) else { return };
+        let extra = log.msgs.len().saturating_sub(LIVE_MAX);
+        let old: Vec<Message> = log.msgs.drain(..extra).collect();
+        for m in &old {
+            log.heights.remove(&m.id);
+        }
+        self.forget_messages(&old);
+    }
+
     // ------------------------------------------------------------ события
 
-    pub fn poll(&mut self) {
+    /// Следующее событие сервера. Остальное (ответы, картинки) разбирается здесь же, строго по порядку очереди:
+    /// приложение сверяет событие с моделью, отдаёт в `on_server`, применяет к модели и только потом берёт следующее.
+    pub fn next_event(&mut self) -> Option<ServerEvent> {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                Ev::History { channel, mode, res } => self.on_history(channel, mode, res),
-                Ev::Sent { channel, local, res } => {
+                Ev::History { channel, generation, mode, res } => {
+                    if generation == self.generation(channel) {
+                        self.on_history(channel, mode, res);
+                    }
+                }
+                Ev::Sent { channel, generation, local, res } => {
+                    // сообщения с тех пор убрали: закончить только отправку, если она ещё на экране
+                    let current = generation == self.generation(channel);
+                    if !current && !self.logs.contains_key(&channel) {
+                        continue;
+                    }
                     let log = self.logs.entry(channel).or_default();
                     match res {
                         Ok(msg) => {
                             log.outbox.retain(|o| o.local != local);
-                            merge(&mut log.msgs, vec![msg]);
-                            log.scroll_to_bottom = true;
+                            if current {
+                                merge(&mut log.msgs, vec![msg]);
+                                log.scroll_to_bottom = true;
+                                self.trim_live(channel);
+                            }
                         }
                         Err(e) => {
                             if let Some(o) = log.outbox.iter_mut().find(|o| o.local == local) {
@@ -479,7 +717,7 @@ impl Chat {
                         }
                     }
                 }
-                Ev::Server(e) => self.on_server(e),
+                Ev::Server(e) => return Some(e),
                 Ev::Disconnected { reason, fatal } => {
                     self.online = false;
                     self.stream_error = Some(reason);
@@ -488,7 +726,10 @@ impl Chat {
                         self.stream = None;
                     }
                 }
-                Ev::Image { id, res } => {
+                Ev::Image { id, req, res } => {
+                    if !matches!(self.images.get(&id), Some(Img::Loading(r)) if *r == req) {
+                        continue;
+                    }
                     let img = match res {
                         Ok((ci, gif)) => {
                             if let Some(g) = gif {
@@ -501,6 +742,9 @@ impl Chat {
                     self.images.insert(id, img);
                 }
                 Ev::Anim { key, res } => {
+                    if !matches!(self.anims.get(&key), Some(ChatAnim::Loading)) {
+                        continue;
+                    }
                     let a = match res {
                         Ok((frames, delays)) => {
                             let bytes = frames.iter().map(|f| f.pixels.len() * 4).sum();
@@ -511,7 +755,10 @@ impl Chat {
                     };
                     self.anims.insert(key, a);
                 }
-                Ev::Attach { channel, res } => {
+                Ev::Attach { channel, generation, res } => {
+                    if generation != self.draft_generation(channel) {
+                        continue;
+                    }
                     let mut errors = Vec::new();
                     let mut added = Vec::new();
                     for r in res {
@@ -546,6 +793,7 @@ impl Chat {
                 },
             }
         }
+        None
     }
 
     fn on_history(&mut self, channel: i64, mode: Mode, res: ApiResult<Vec<Message>>) {
@@ -588,9 +836,8 @@ impl Chat {
         }
     }
 
-    fn on_server(&mut self, e: ServerEvent) {
-        // всё, включая сообщения (непрочитанные, ЛС), — приложению
-        self.events_out.push(e.clone());
+    /// Событие, принятое приложением (`model::accept_event`).
+    pub fn on_server(&mut self, e: &ServerEvent) {
         match e {
             ServerEvent::Hello | ServerEvent::Resync => {
                 self.online = true;
@@ -602,22 +849,19 @@ impl Chat {
                     self.fetch(id, if empty { Mode::Latest } else { Mode::After });
                 }
             }
-            ServerEvent::MessageCreated { message } => {
-                if let Some(log) = self.logs.get_mut(&message.channel_id)
-                    && log.loaded
-                {
-                    merge(&mut log.msgs, vec![message]);
-                }
-            }
-            ServerEvent::MessageDeleted { channel_id, message_id } => self.remove_message(channel_id, message_id),
+            ServerEvent::MessageCreated { message } => self.store(message.clone()),
+            ServerEvent::MessageDeleted { channel_id, message_id } => self.remove_message(*channel_id, *message_id),
             ServerEvent::ReactionsChanged { channel_id, message_id, reactions } => {
-                if let Some(m) = self.logs.get_mut(&channel_id).and_then(|l| l.msgs.iter_mut().find(|m| m.id == message_id)) {
-                    m.reactions = reactions;
+                if let Some(m) = self.early.as_mut().and_then(|e| e.get_mut(channel_id)?.iter_mut().find(|m| m.id == *message_id)) {
+                    m.reactions = reactions.clone();
+                }
+                if let Some(m) = self.logs.get_mut(channel_id).and_then(|l| l.msgs.iter_mut().find(|m| m.id == *message_id)) {
+                    m.reactions = reactions.clone();
                 }
             }
-            ServerEvent::UserUpdated { user } => self.users_in.push(user),
-            ServerEvent::MemberUpserted { member, .. } => self.users_in.push(member.user),
-            // серверы, каналы, голос — забирает модель (take_events)
+            ServerEvent::UserUpdated { user } => self.users_in.push(user.clone()),
+            ServerEvent::MemberUpserted { member, .. } => self.users_in.push(member.user.clone()),
+            // серверы, каналы, голос — дело модели
             _ => {}
         }
     }
@@ -657,7 +901,7 @@ impl Chat {
         let sticker = out.sticker.clone();
         let files: Vec<(Arc<Vec<u8>>, String, bool)> = out.images.iter().map(|i| (i.bytes.clone(), i.name.clone(), i.thumb.is_none())).collect();
         let gif = out.gif.clone();
-        let local = out.local;
+        let (local, generation) = (out.local, self.generation(channel));
         self.spawn(
             async move {
                 let mut attachments = Vec::with_capacity(files.len() + 1);
@@ -669,7 +913,7 @@ impl Chat {
                 }
                 api.send_message(channel, &SendMessageRequest { content, attachments, sticker }).await
             },
-            move |res| Ev::Sent { channel, local, res },
+            move |res| Ev::Sent { channel, generation, local, res },
         );
     }
 
@@ -706,24 +950,22 @@ impl Chat {
         self.emoji_menu = true;
     }
 
-    /// Можно ли удалять чужие сообщения в канале, который сейчас рисуется (приложение ставит перед `ui`).
-    pub fn set_manage_messages(&mut self, on: bool) {
-        self.manage_messages = on;
-    }
-
     /// Права и цвета ников в канале, который сейчас рисуется (приложение ставит перед `ui`).
-    pub fn set_access(&mut self, send: bool, attach: bool, name_colors: HashMap<i64, Color32>, in_server: bool) {
+    pub fn set_access(&mut self, rights: ChatRights, name_colors: HashMap<i64, Color32>, in_server: bool) {
         self.in_server = in_server;
-        self.can_send = send;
-        self.can_attach = attach;
+        self.rights = rights;
         self.name_colors = name_colors;
+        if !rights.can_react(false) {
+            self.react_menu = None;
+            self.react_picker = None;
+        }
     }
 
     /// Свои файлы прикреплять можно (иначе — короткая подсказка внизу).
     fn attach_allowed(&mut self) -> bool {
-        let ok = self.can_send && self.can_attach;
+        let ok = self.rights.send && self.rights.attach;
         if !ok {
-            self.notice = Some((if self.can_send { "Нет права прикреплять файлы" } else { "Нет прав писать в этот канал" }.into(), self.ctx.input(|i| i.time)));
+            self.notice = Some((if self.rights.send { "Нет права прикреплять файлы" } else { "Нет прав писать в этот канал" }.into(), self.ctx.input(|i| i.time)));
         }
         ok
     }
@@ -735,7 +977,12 @@ impl Chat {
 
     /// Убрать сообщение из ленты (удалено мной или пришло событие).
     fn remove_message(&mut self, channel: i64, mid: i64) {
+        if let Some(list) = self.early.as_mut().and_then(|e| e.get_mut(&channel)) {
+            list.retain(|m| m.id != mid);
+        }
         if let Some(log) = self.logs.get_mut(&channel) {
+            let deleted = log.msgs.iter().filter(|m| m.id == mid).flat_map(|m| m.attachments.iter().map(|a| a.id));
+            log.deleted_attachments.extend(deleted);
             log.msgs.retain(|m| m.id != mid);
             log.heights.remove(&mid);
         }
@@ -807,12 +1054,13 @@ impl Chat {
     }
 
     fn attach_bytes(&self, channel: i64, sources: Vec<Source>) {
+        let generation = self.draft_generation(channel);
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             let res: Vec<Result<Prepared, String>> = sources.into_iter().filter_map(|s| s.load().transpose()).map(|r| r.and_then(|(b, name)| prepare_any(b, name))).collect();
             if !res.is_empty() {
-                let _ = tx.send(Ev::Attach { channel, res });
+                let _ = tx.send(Ev::Attach { channel, generation, res });
                 ctx.request_repaint();
             }
         });
@@ -830,6 +1078,7 @@ impl Chat {
     }
 
     fn pick_files(&self, channel: i64) {
+        let generation = self.draft_generation(channel);
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
@@ -844,7 +1093,7 @@ impl Chat {
             };
             let res: Vec<Result<Prepared, String>> =
                 paths.into_iter().filter_map(|p| Source::File(p).load().transpose()).map(|r| r.and_then(|(b, name)| prepare_any(b, name))).collect();
-            let _ = tx.send(Ev::Attach { channel, res });
+            let _ = tx.send(Ev::Attach { channel, generation, res });
             ctx.request_repaint();
         });
     }
@@ -935,7 +1184,9 @@ impl Chat {
         if self.images.contains_key(&id) {
             return;
         }
-        self.images.insert(id, Img::Loading);
+        self.image_req += 1;
+        let req = self.image_req;
+        self.images.insert(id, Img::Loading(req));
         let api = self.api.clone();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         self.rt.spawn(async move {
@@ -948,7 +1199,7 @@ impl Chat {
                 .unwrap_or_else(|e| Err(format!("{e}"))),
                 Err(e) => Err(e.message),
             };
-            let _ = tx.send(Ev::Image { id, res });
+            let _ = tx.send(Ev::Image { id, req, res });
             ctx.request_repaint();
         });
     }
@@ -1024,9 +1275,11 @@ impl Chat {
 
     // ------------------------------------------------------------ UI
 
-    /// Центр окна для текстового канала: лента + поле ввода. `modal` — поверх открыто окно (не ловим Ctrl+V).
+    /// Центр окна для текстового канала: лента + поле ввода. `modal` — поверх открыто окно: ввод — ему, а не чату.
     pub fn ui(&mut self, ui: &mut Ui, ch: &Channel, modal: bool, people: &People) {
-        self.open(ch.id);
+        // свои окна чата — тоже окна: подтверждение удаления и просмотр картинки
+        let modal = modal || self.delete_confirm.is_some() || self.lightbox_open();
+        self.show_channel(ch.id);
         let composer_id = Id::new(("composer", ch.id));
         #[cfg(debug_assertions)]
         self.debug_script(ui, ch.id);
@@ -1040,7 +1293,7 @@ impl Chat {
             .show(ui, |ui| {
                 // мерить содержимое, а не ui.min_rect(): у панели с exact_size он не меньше прошлой высоты — поле не сжималось после картинок
                 let top = ui.cursor().top();
-                ui.scope(|ui| self.ui_composer(ui, ch, composer_id)).response.rect.bottom() - top
+                ui.scope(|ui| self.ui_composer(ui, ch, composer_id, modal)).response.rect.bottom() - top
             });
         let need = (panel.inner + 24.0).ceil();
         if (need - self.composer_h).abs() > 0.5 {
@@ -1073,7 +1326,7 @@ impl Chat {
         self.paste_down = down;
         let focus = ui.memory(|m| m.focused());
         let ours = focus.is_none() || focus == Some(composer_id);
-        if edge && !text_paste && !modal && ours && self.lightbox.is_none() && self.attach_allowed() {
+        if edge && !text_paste && !modal && ours && self.attach_allowed() {
             self.paste_from_clipboard(channel);
             ui.memory_mut(|m| m.request_focus(composer_id));
         }
@@ -1081,6 +1334,7 @@ impl Chat {
 
     fn ui_feed(&mut self, ui: &mut Ui, ch: &Channel, people: &People) {
         let me_online = self.online;
+        let live_only = self.live_only.contains(&ch.id);
         let stream_error = self.stream_error.clone();
         let log = self.logs.entry(ch.id).or_default();
         if !log.loaded {
@@ -1138,7 +1392,12 @@ impl Chat {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.add_space(12.0);
-                if reached_start && msgs.is_empty() && outbox.is_empty() {
+                if live_only {
+                    if msgs.is_empty() && outbox.is_empty() {
+                        ui.add_space((ui.available_height() * 0.25).max(20.0));
+                        kit::cat_state(ui, kit::Cat::Peek, LIVE_EMPTY.0, LIVE_EMPTY.1, None);
+                    }
+                } else if reached_start && msgs.is_empty() && outbox.is_empty() {
                     // Пустой канал — кот и приглашение написать первым.
                     ui.add_space((ui.available_height() * 0.25).max(20.0));
                     let hint = if crate::dms::is_dm(ch) { format!("Напиши {} первым", ch.name) } else { format!("Напиши первым в #{}", ch.name) };
@@ -1302,7 +1561,9 @@ impl Chat {
                             let Some(e) = crate::reactions::emoji(&r.name) else { continue };
                             let mine = crate::reactions::mine(r, self.me_id);
                             let who: Vec<String> = r.users.iter().map(|u| people.by_identity(&u.to_string()).map(|p| p.shown_name().to_string()).unwrap_or_else(|| format!("#{u}"))).collect();
-                            if reaction_chip(ui, e, r.users.len(), mine).on_hover_text(who.join(", ")).clicked() {
+                            // снять свою можно всегда
+                            let enabled = mine || self.rights.can_react(true);
+                            if reaction_chip(ui, e, r.users.len(), mine, enabled).on_hover_text(who.join(", ")).clicked() {
                                 act = Some(FeedAct::React { mid: m.id, name: r.name.clone(), on: !mine });
                             }
                         }
@@ -1316,7 +1577,7 @@ impl Chat {
             ui.painter().set(bg_idx, egui::Shape::rect_filled(row, CornerRadius::same(kit::R_ROW), t::p().row_hover));
         }
         // удалить — при наведении (корзина левее реакции) и по ПКМ на строке
-        let can_delete = m.author.id == self.me_id || self.manage_messages;
+        let can_delete = m.author.id == self.me_id || self.rights.manage;
         let menu_here = self.msg_menu.is_some_and(|(id, _)| id == m.id);
         if can_delete && (hovered || menu_here) {
             let dr = Rect::from_center_size(pos2(row.right() - 56.0, row.top() + 14.0), vec2(30.0, 24.0));
@@ -1354,9 +1615,9 @@ impl Chat {
                 self.msg_menu = None;
             }
         }
-        // «добавить реакцию» — при наведении, справа сверху строки
+        // «добавить реакцию» (любой эмодзи; уже стоящие — нажатием на них) — при наведении, справа сверху строки
         let menu_open = self.react_menu == Some(m.id) || self.react_picker.is_some_and(|(id, _)| id == m.id);
-        if hovered || menu_open {
+        if self.rights.can_react(false) && (hovered || menu_open) {
             let br = Rect::from_center_size(pos2(row.right() - 22.0, row.top() + 14.0), vec2(30.0, 24.0));
             let resp = ui.interact(br, Id::new(("react-btn", m.id)), Sense::click());
             ui.painter().rect_filled(br, CornerRadius::same(8), if resp.hovered() || menu_open { t::p().surface_2 } else { t::p().surface });
@@ -1510,8 +1771,10 @@ impl Chat {
         act
     }
 
-    fn ui_composer(&mut self, ui: &mut Ui, ch: &Channel, id: Id) {
-        if !self.can_send {
+    /// Поле ввода. Пока поверх открыто окно (`modal`), оно не забирает фокус и не отвечает на клавиши подсказок и Enter:
+    /// egui снимает фокус с закрытого окном поля только при его отрисовке, то есть после этих проверок.
+    fn ui_composer(&mut self, ui: &mut Ui, ch: &Channel, id: Id, modal: bool) {
+        if !self.rights.send {
             self.sticker_menu = false;
             self.emoji_menu = false;
             self.gif_menu = false;
@@ -1577,7 +1840,7 @@ impl Chat {
                 // horizontal, а не with_layout: тот занимает всю высоту панели, и поле не сжималось обратно (после картинок)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let attach = ui.add_enabled_ui(self.can_attach, |ui| kit::icon_button(ui, ph::PLUS_CIRCLE, kit::IconState::Normal, "Прикрепить файл (или Ctrl+V, перетаскивание)"));
+                    let attach = ui.add_enabled_ui(self.rights.attach, |ui| kit::icon_button(ui, ph::PLUS_CIRCLE, kit::IconState::Normal, "Прикрепить файл (или Ctrl+V, перетаскивание)"));
                     if attach.inner.on_disabled_hover_text("Нет права прикреплять файлы").clicked() {
                         pick = true;
                     }
@@ -1598,8 +1861,8 @@ impl Chat {
                     gif_anchor = Some(gf.rect);
                     // :код — подсказка; стрелки/Tab/Enter/Esc забираем до поля ввода
                     let cursor = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| usize::from(r.primary.index));
-                    let q = cursor.filter(|_| ui.memory(|m| m.has_focus(id))).and_then(|c| crate::emoji::query_at_cursor(&d.text, c).map(|(s, q)| (s, c, q)));
-                    if q.as_ref().map(|x| &x.2) != self.suggest_hidden.as_ref() {
+                    let q = cursor.filter(|_| !modal && ui.memory(|m| m.has_focus(id))).and_then(|c| crate::emoji::query_at_cursor(&d.text, c).map(|(s, q)| (s, c, q)));
+                    if !modal && q.as_ref().map(|x| &x.2) != self.suggest_hidden.as_ref() {
                         self.suggest_hidden = None;
                     }
                     let list = match &q {
@@ -1635,13 +1898,14 @@ impl Chat {
                         } else if self.suggest_hidden.is_none() {
                             suggest = Some((start, cur, list));
                         }
-                    } else {
+                    } else if !modal {
                         self.suggest_sel = 0;
                     }
                     let can_send = !d.text.trim().is_empty() || !d.images.is_empty();
                     let w = ui.available_width() - 40.0;
                     // Enter — отправить, Shift+Enter — новая строка
-                    let enter = ui.memory(|m| m.has_focus(id))
+                    let enter = !modal
+                        && ui.memory(|m| m.has_focus(id))
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt);
                     let text_c = t::p().text;
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -1744,7 +2008,8 @@ impl Chat {
             self.sticker_menu = false;
             self.gif_picker.reset();
         }
-        if self.gif_menu && let Some(a) = gif_anchor {
+        // панели GIF и эмодзи тоже ловят Enter и Esc — под окном не показываются
+        if self.gif_menu && !modal && let Some(a) = gif_anchor {
             match self.gif_picker.show(ui.ctx(), Id::new("gif-menu"), pos2(a.left(), a.top() - 8.0), Align2::LEFT_BOTTOM, a) {
                 crate::gif_picker::GifOut::Picked(item) => {
                     self.send_gif(ch.id, item.gif);
@@ -1758,7 +2023,7 @@ impl Chat {
                 crate::gif_picker::GifOut::None => {}
             }
         }
-        if self.emoji_menu && let Some(a) = emoji_anchor {
+        if self.emoji_menu && !modal && let Some(a) = emoji_anchor {
             let recent = self.recent_emoji.clone();
             match self.emoji_picker.show(ui.ctx(), Id::new("emoji-menu"), pos2(a.left(), a.top() - 8.0), Align2::LEFT_BOTTOM, a, &recent) {
                 crate::emoji::picker::PickerOut::Picked(e) => {
@@ -1824,7 +2089,7 @@ impl Chat {
             ui.memory_mut(|m| m.request_focus(id));
         }
         // Открыли канал — сразу можно печатать.
-        if ui.memory(|m| m.focused().is_none()) && !self.lightbox_open() {
+        if !modal && ui.memory(|m| m.focused().is_none()) {
             ui.memory_mut(|m| m.request_focus(id));
         }
     }
@@ -1839,7 +2104,7 @@ impl Chat {
         p.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(170));
         let card = Rect::from_center_size(r.center(), vec2(360.0, 150.0));
         p.rect(card, CornerRadius::same(14), t::p().surface_2, Stroke::new(2.0, t::p().accent), StrokeKind::Inside);
-        let (icon, text) = if self.can_send && self.can_attach { (ph::IMAGE, "Отпустите, чтобы прикрепить") } else { (ph::PROHIBIT, "Нет права прикреплять файлы") };
+        let (icon, text) = if self.rights.send && self.rights.attach { (ph::IMAGE, "Отпустите, чтобы прикрепить") } else { (ph::PROHIBIT, "Нет права прикреплять файлы") };
         p.text(card.center() - vec2(0.0, 22.0), Align2::CENTER_CENTER, icon, t::font(36.0), t::p().accent);
         p.text(card.center() + vec2(0.0, 26.0), Align2::CENTER_CENTER, text, t::semibold(16.0), t::p().text);
     }
@@ -1988,19 +2253,19 @@ fn paint_file_card(p: &egui::Painter, r: Rect, name: &str, size: u64, hovered: b
     }
 }
 
-/// Значок реакции под сообщением: эмодзи и сколько; своя — подсвечена.
-fn reaction_chip(ui: &mut Ui, emoji: &str, n: usize, mine: bool) -> egui::Response {
+/// Значок реакции под сообщением: эмодзи и сколько; своя — подсвечена. `enabled` = false — только посмотреть.
+fn reaction_chip(ui: &mut Ui, emoji: &str, n: usize, mine: bool, enabled: bool) -> egui::Response {
     const E: f32 = 18.0;
     let g = ui.painter().layout_no_wrap(n.to_string(), t::font(14.0), if mine { t::p().accent } else { t::p().text });
-    let (r, resp) = ui.allocate_exact_size(vec2(E + 6.0 + g.size().x + 18.0, E.max(g.size().y) + 8.0), Sense::click());
-    let (fill, stroke) = if mine { (t::p().accent_soft, t::p().accent) } else if resp.hovered() { (t::p().row_hover, t::p().text_muted) } else { (t::p().surface_2, t::p().border) };
+    let (r, resp) = ui.allocate_exact_size(vec2(E + 6.0 + g.size().x + 18.0, E.max(g.size().y) + 8.0), if enabled { Sense::click() } else { Sense::hover() });
+    let (fill, stroke) = if mine { (t::p().accent_soft, t::p().accent) } else if enabled && resp.hovered() { (t::p().row_hover, t::p().text_muted) } else { (t::p().surface_2, t::p().border) };
     ui.painter().rect(r, CornerRadius::same(255), fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
     let er = Rect::from_min_size(pos2(r.left() + 9.0, r.center().y - E / 2.0), vec2(E, E));
     if !crate::emoji::paint::paint(ui.painter(), er, emoji) {
         ui.painter().text(er.center(), Align2::CENTER_CENTER, emoji, t::font(14.0), t::p().text);
     }
     ui.painter().galley(pos2(er.right() + 6.0, r.center().y - g.size().y / 2.0), g, t::p().text);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 fn outgoing_row(ui: &mut Ui, o: &Outgoing) -> Option<FeedAct> {
@@ -2501,5 +2766,473 @@ mod tests {
         let now = Local::now().timestamp();
         assert_eq!(day_label(now), "Сегодня");
         assert_eq!(day_label(now - 86_400), "Вчера");
+    }
+
+    /// Чат без сети: задачи ставятся в очередь рантайма, но никогда не выполняются.
+    fn chat() -> (tokio::runtime::Runtime, Chat) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let chat = Chat::new(rt.handle().clone(), egui::Context::default(), Api::new("http://127.0.0.1:9", None));
+        (rt, chat)
+    }
+
+    fn with_att(id: i64, att: i64) -> Message {
+        Message { attachments: vec![Attachment { id: att, name: String::new(), mime: "image/png".into(), size: 1, width: 1, height: 1 }], ..msg(id) }
+    }
+
+    fn ids(chat: &Chat) -> Vec<i64> {
+        chat.logs.get(&1).map(|l| l.msgs.iter().map(|m| m.id).collect()).unwrap_or_default()
+    }
+
+    /// Ответ на запрос истории, начатый в поколении `gen`.
+    fn history(chat: &mut Chat, generation: u64, list: Vec<Message>) {
+        chat.tx.send(Ev::History { channel: 1, generation, mode: Mode::Latest, res: Ok(list) }).unwrap();
+        assert!(chat.next_event().is_none());
+    }
+
+    fn image() -> ColorImage {
+        ColorImage::filled([1, 1], Color32::RED)
+    }
+
+    /// Загруженный канал 1: сообщение 5 с вложением 50 (картинка и GIF в памяти), черновик, отправляемое сообщение, меню.
+    fn filled() -> (tokio::runtime::Runtime, Chat) {
+        let (rt, mut c) = chat();
+        c.open(1);
+        history(&mut c, 0, vec![with_att(5, 50)]);
+        c.images.insert(50, Img::Ready(c.ctx.load_texture("x", image(), TextureOptions::LINEAR)));
+        c.touch_image(50);
+        c.gifs.insert(50, Arc::new(vec![1]));
+        c.anims.insert("50@64x64".into(), ChatAnim::Loading);
+        c.anims.insert("500@64x64".into(), ChatAnim::Loading);
+        c.drafts.entry(1).or_default().text = "отправляю".into();
+        c.send(1);
+        c.drafts.entry(1).or_default().text = "черновик".into();
+        c.lightbox = Some(50);
+        c.msg_menu = Some((5, pos2(0.0, 0.0)));
+        c.delete_confirm = Some((1, 5, String::new()));
+        c.react_menu = Some(5);
+        c.react_picker = Some((5, Rect::NOTHING));
+        (rt, c)
+    }
+
+    fn assert_no_content(c: &Chat) {
+        assert!(c.images.is_empty() && c.gifs.is_empty(), "вложения канала выгружены");
+        assert_eq!(c.anims.keys().collect::<Vec<_>>(), ["500@64x64"], "чужая анимация осталась");
+        assert!(c.lightbox.is_none() && c.msg_menu.is_none() && c.delete_confirm.is_none());
+        assert!(c.react_menu.is_none() && c.react_picker.is_none());
+    }
+
+    /// Чат на экране: канал 1 открыт, в черновике `text`. `window` — поверх открыто окно (настоящее, egui::Modal).
+    struct OnScreen {
+        _rt: tokio::runtime::Runtime,
+        chat: Chat,
+        people: People,
+        window: bool,
+    }
+
+    impl OnScreen {
+        fn new(text: &str, window: bool) -> Self {
+            let (rt, mut chat) = chat();
+            t::install_for_test(&chat.ctx);
+            let people = People::new(rt.handle().clone(), chat.ctx.clone(), Api::new("http://127.0.0.1:9", None));
+            chat.open(1);
+            history(&mut chat, 0, vec![]);
+            chat.drafts.entry(1).or_default().text = text.into();
+            Self { _rt: rt, chat, people, window }
+        }
+
+        /// Кадр; возвращает, досталось ли нажатие `key` окну (оно рисуется после чата).
+        fn frame(&mut self, key: Option<Key>) -> bool {
+            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(880.0, 560.0))),
+                events: key.into_iter().map(press).collect(),
+                ..Default::default()
+            };
+            let ch: Channel = serde_json::from_value(serde_json::json!({ "id": 1, "name": "общий", "kind": "text", "server_id": 1 })).unwrap();
+            let mut left = false;
+            let (chat, people, window) = (&mut self.chat, &self.people, self.window);
+            let ctx = chat.ctx.clone();
+            let mut out = ctx.run_ui(input, |ui| {
+                chat.ui(ui, &ch, window, people);
+                left |= key.is_some_and(|k| ui.input(|i| i.key_pressed(k)));
+                if window {
+                    kit::modal(ui.ctx(), "test-window", "Окно", 300.0, |ui| {
+                        ui.label("текст");
+                    });
+                }
+            });
+            out.textures_delta.clear(); // рисовать нечем
+            left
+        }
+
+        fn frames(&mut self) {
+            for _ in 0..4 {
+                self.frame(None);
+            }
+        }
+
+        fn focused(&self) -> bool {
+            self.chat.ctx.memory(|m| m.has_focus(Id::new(("composer", 1i64))))
+        }
+
+        fn draft(&self) -> &str {
+            &self.chat.drafts[&1].text
+        }
+
+        fn sent(&self) -> usize {
+            self.chat.logs[&1].outbox.len()
+        }
+    }
+
+    #[test]
+    fn enter_under_window_does_not_send_draft() {
+        let mut s = OnScreen::new("черновик", true);
+        for _ in 0..4 {
+            s.frame(None);
+            let focused = s.focused();
+            s.frame(Some(Key::Enter));
+            assert_eq!((s.sent(), s.draft()), (0, "черновик"));
+            assert!(!focused, "поле не забирает фокус у окна");
+        }
+        // окно закрыли — снова сразу можно печатать и отправлять
+        s.window = false;
+        s.frames();
+        assert!(s.focused());
+        s.frame(Some(Key::Enter));
+        assert_eq!((s.sent(), s.draft()), (1, ""));
+        // окно открылось, когда поле ещё в фокусе
+        let mut s = OnScreen::new("черновик", false);
+        s.frames();
+        assert!(s.focused());
+        s.window = true;
+        s.frame(Some(Key::Enter));
+        assert_eq!((s.sent(), s.draft()), (0, "черновик"));
+    }
+
+    #[test]
+    fn enter_under_chat_own_windows_does_not_send_draft() {
+        let confirm: fn(&mut Chat) = |c| c.delete_confirm = Some((1, 5, String::new()));
+        let lightbox: fn(&mut Chat) = |c| c.lightbox = Some(50);
+        for open in [confirm, lightbox] {
+            let mut s = OnScreen::new("черновик", false);
+            s.frames();
+            assert!(s.focused());
+            open(&mut s.chat);
+            for _ in 0..3 {
+                s.frame(Some(Key::Enter));
+                assert_eq!((s.sent(), s.draft()), (0, "черновик"));
+            }
+        }
+    }
+
+    /// Курсор стоит после `:кода`, в списке подсказок выбрана вторая.
+    fn suggesting() -> OnScreen {
+        let mut s = OnScreen::new(":hea", false);
+        s.frames();
+        let id = Id::new(("composer", 1i64));
+        let mut st = egui::text_edit::TextEditState::load(&s.chat.ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(4))));
+        st.store(&s.chat.ctx, id);
+        s.frame(Some(Key::ArrowDown));
+        assert_eq!(s.chat.suggest_sel, 1, "подсказки открыты");
+        s
+    }
+
+    #[test]
+    fn suggestions_leave_keys_to_window() {
+        for key in [Key::Enter, Key::Tab, Key::ArrowDown, Key::ArrowUp, Key::Escape] {
+            let mut s = suggesting();
+            s.window = true;
+            assert!(s.frame(Some(key)), "{key:?} достаётся окну");
+            assert_eq!((s.draft(), s.chat.suggest_sel, s.chat.suggest_hidden.as_deref(), s.sent()), (":hea", 1, None, 0), "{key:?}");
+        }
+        // без окна — как раньше
+        for key in [Key::Enter, Key::Tab] {
+            let mut s = suggesting();
+            assert!(!s.frame(Some(key)));
+            assert!(s.sent() == 0 && s.draft() != ":hea", "{key:?} вставляет эмодзи");
+        }
+    }
+
+    #[test]
+    fn forget_channel_drops_everything() {
+        let (_rt, mut c) = filled();
+        let local = c.logs[&1].outbox[0].local;
+        c.forget_channel(1);
+        assert!(!c.logs.contains_key(&1) && !c.drafts.contains_key(&1));
+        assert_no_content(&c);
+        // поздние ответы ничего не возвращают
+        c.tx.send(Ev::Sent { channel: 1, generation: 0, local, res: Ok(msg(6)) }).unwrap();
+        c.tx.send(Ev::Image { id: 50, req: 1, res: Ok((image(), Some(Arc::new(vec![1])))) }).unwrap();
+        c.tx.send(Ev::Anim { key: "50@64x64".into(), res: Err(String::new()) }).unwrap();
+        c.tx.send(Ev::Attach { channel: 1, generation: 0, res: vec![Ok(Prepared { bytes: vec![1], thumb: None, size: [0, 0], name: "f".into() })] }).unwrap();
+        history(&mut c, 0, vec![msg(5)]);
+        c.on_server(&ServerEvent::ReactionsChanged { channel_id: 1, message_id: 5, reactions: vec![] });
+        c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 });
+        assert!(!c.logs.contains_key(&1) && !c.drafts.contains_key(&1));
+        assert_no_content(&c);
+    }
+
+    #[test]
+    fn stale_history_response_is_dropped() {
+        let (_rt, mut c) = chat();
+        c.open(1);
+        c.forget_channel(1);
+        history(&mut c, 0, vec![msg(5)]);
+        assert!(!c.logs.contains_key(&1), "ответ до потери доступа не создаёт ленту");
+        // доступ вернули, канал открыт снова: прежний ответ не подходит и новому запросу не мешает
+        c.open(1);
+        history(&mut c, 0, vec![msg(5)]);
+        assert!(!c.logs[&1].loaded && c.logs[&1].loading);
+        history(&mut c, 1, vec![msg(7)]);
+        assert_eq!(ids(&c), [7]);
+        assert!(c.logs[&1].loaded);
+    }
+
+    #[test]
+    fn stale_image_response_is_dropped() {
+        let (_rt, mut c) = chat();
+        c.request_image(50);
+        let Some(&Img::Loading(old)) = c.images.get(&50) else { panic!("картинка не запрошена") };
+        c.drop_attachments([50]);
+        c.request_image(50);
+        c.tx.send(Ev::Image { id: 50, req: old, res: Ok((image(), None)) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert!(matches!(c.images.get(&50), Some(Img::Loading(_))), "ждём ответа на новый запрос");
+    }
+
+    #[test]
+    fn clear_history_keeps_draft_and_outbox() {
+        let (_rt, mut c) = filled();
+        let local = c.logs[&1].outbox[0].local;
+        c.set_live_only(HashSet::from([1]));
+        c.clear_history(1);
+        assert!(ids(&c).is_empty());
+        assert_no_content(&c);
+        assert_eq!(c.drafts[&1].text, "черновик");
+        assert_eq!(c.logs[&1].outbox.len(), 1);
+        // отправка закончилась: «отправляется» пропало, но сообщение из прежней истории не вернулось
+        c.tx.send(Ev::Sent { channel: 1, generation: 0, local, res: Ok(msg(6)) }).unwrap();
+        history(&mut c, 0, vec![msg(5)]);
+        assert!(c.logs[&1].outbox.is_empty());
+        assert!(ids(&c).is_empty());
+    }
+
+    #[test]
+    fn live_only_never_requests_history() {
+        let (_rt, mut c) = chat();
+        c.set_live_only(HashSet::from([1]));
+        c.on_server(&ServerEvent::MessageCreated { message: msg(5) });
+        c.open(1);
+        let l = &c.logs[&1];
+        assert!(l.loaded && l.reached_start && !l.loading, "загружен, раньше ничего нет");
+        c.on_server(&ServerEvent::Resync);
+        c.on_server(&ServerEvent::Hello);
+        c.fetch(1, Mode::Older);
+        let l = &c.logs[&1];
+        assert!(!l.loading && !l.loading_older);
+        assert_eq!(ids(&c), [5], "накопленное осталось");
+        // историю открыли — загружается заново
+        c.set_live_only(HashSet::new());
+        c.reload_history(1);
+        assert!(c.logs[&1].loading && !c.logs[&1].loaded);
+        history(&mut c, 1, vec![msg(4), msg(5)]);
+        assert_eq!(ids(&c), [4, 5]);
+    }
+
+    #[test]
+    fn live_only_keeps_unopened_messages() {
+        let (_rt, mut c) = chat();
+        c.end_early();
+        c.set_live_only(HashSet::from([1]));
+        c.on_server(&ServerEvent::MessageCreated { message: with_att(1, 50) });
+        c.images.insert(50, Img::Failed(String::new()));
+        for id in 2..=501 {
+            c.on_server(&ServerEvent::MessageCreated { message: msg(id) });
+        }
+        assert_eq!(ids(&c), (2..=501).collect::<Vec<_>>(), "последние 500");
+        assert!(c.images.is_empty(), "вложение вытесненного сообщения выгружено");
+        c.on_server(&ServerEvent::MessageCreated { message: Message { channel_id: 2, ..msg(600) } });
+        assert!(!c.logs.contains_key(&2), "неоткрытый обычный канал загрузится при открытии");
+    }
+
+    /// Пока раскладки не загружены, неизвестно, у каких каналов нет истории: их сообщения больше нигде не взять.
+    #[test]
+    fn early_messages_stay_only_in_live_only_channels() {
+        let (_rt, mut c) = chat();
+        c.on_server(&ServerEvent::MessageCreated { message: msg(5) });
+        c.on_server(&ServerEvent::MessageCreated { message: msg(6) });
+        c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 6 });
+        c.on_server(&ServerEvent::MessageCreated { message: Message { channel_id: 2, ..msg(7) } });
+        c.on_server(&ServerEvent::ReactionsChanged { channel_id: 1, message_id: 5, reactions: vec![proto::Reaction { name: "fire".into(), users: vec![2] }] });
+        let kept = c.set_live_only(HashSet::from([1]));
+        assert_eq!(kept.iter().map(|m| m.id).collect::<Vec<_>>(), [5]);
+        assert_eq!(ids(&c), [5]);
+        assert_eq!(c.logs[&1].msgs[0].reactions.len(), 1);
+        assert!(!c.logs.contains_key(&2));
+        assert!(c.set_live_only(HashSet::from([1])).is_empty(), "только один раз");
+        c.end_early();
+        assert!(c.set_live_only(HashSet::from([1, 2])).is_empty(), "остальные не нужны");
+    }
+
+    /// События и ответы разбираются строго по очереди: до раскладки — принимаются и потом вычищаются, после — отбрасываются.
+    #[test]
+    fn events_keep_stream_order() {
+        use crate::model::{AccessChange, Model, accept_event};
+        let channel: Channel = serde_json::from_str(r#"{"id":1,"name":"c","kind":"text","server_id":1,"my_perms":196608}"#).unwrap();
+        let mut model = Model::with_me(5);
+        model.set_servers(vec![proto::Server { id: 1, name: "s".into(), owner_id: 9, ..Default::default() }]);
+        model.set_layout(1, proto::ChannelLayout { categories: vec![], channels: vec![channel] });
+        let (_rt, mut c) = chat();
+        c.open(1);
+        c.tx.send(Ev::History { channel: 1, generation: 0, mode: Mode::Latest, res: Ok(vec![msg(1)]) }).unwrap();
+        for e in [
+            ServerEvent::MessageCreated { message: msg(2) },
+            ServerEvent::LayoutChanged { server_id: 1, layout: proto::ChannelLayout { categories: vec![], channels: vec![] } },
+            ServerEvent::MessageCreated { message: msg(3) },
+        ] {
+            c.tx.send(Ev::Server(e)).unwrap();
+        }
+        let mut seen = Vec::new();
+        while let Some(e) = c.next_event() {
+            if !accept_event(&model, &e) {
+                continue;
+            }
+            c.on_server(&e);
+            seen.push(ids(&c));
+            model.apply(&e);
+            for change in model.take_access_changes() {
+                assert_eq!(change, AccessChange::Gone(1));
+                c.forget_channel(1);
+            }
+        }
+        assert_eq!(seen, [vec![1, 2], vec![1, 2]], "сообщение 3 не дошло до чата");
+        assert!(!c.logs.contains_key(&1));
+    }
+
+    #[test]
+    fn reaction_rights() {
+        let r = ChatRights { send: true, attach: true, manage: false, history: true, new_reactions: false };
+        assert!(r.can_react(true), "уже стоящую — с правом читать историю");
+        assert!(!r.can_react(false), "новый эмодзи — только с правом добавлять реакции");
+        assert!(ChatRights { new_reactions: true, ..r }.can_react(false));
+        let blind = ChatRights { history: false, new_reactions: true, ..r };
+        assert!(!blind.can_react(true) && !blind.can_react(false), "без истории ставить нельзя");
+    }
+
+    #[test]
+    fn chat_rights_come_from_channel() {
+        use proto::perm;
+        let mut m = crate::model::Model::with_me(5);
+        // владелец сервера: права канала от нового бэкенда всё равно важнее
+        m.set_servers(vec![proto::Server { id: 1, name: "s".into(), owner_id: 5, ..Default::default() }]);
+        let ch = |my_perms| Channel { my_perms, ..serde_json::from_str(r#"{"id":1,"name":"c","kind":"text","server_id":1}"#).unwrap() };
+        let all = ChatRights { send: true, attach: true, manage: true, history: true, new_reactions: true };
+        let none = ChatRights { send: false, attach: false, manage: false, history: false, new_reactions: false };
+        assert_eq!(ChatRights::of(&m, &ch(None)), all);
+        assert_eq!(ChatRights::of(&m, &ch(Some(0))), none);
+        assert_eq!(ChatRights::of(&m, &ch(Some(perm::SEND_MESSAGES | perm::MANAGE_MESSAGES))), ChatRights { send: true, manage: true, ..none });
+        assert_eq!(ChatRights::of(&m, &crate::dms::group_channel(1)), ChatRights { manage: false, ..all }, "ЛС");
+    }
+
+    #[test]
+    fn gone_channel_closes_its_pickers() {
+        let (_rt, mut c) = chat();
+        c.show_channel(1);
+        (c.sticker_menu, c.emoji_menu, c.gif_menu) = (true, true, true);
+        c.forget_channel(1);
+        assert!(!c.sticker_menu && !c.emoji_menu && !c.gif_menu, "иначе выбор ушёл бы в другой канал");
+    }
+
+    #[test]
+    fn other_gone_channel_keeps_pickers() {
+        let (_rt, mut c) = chat();
+        c.show_channel(1);
+        c.gif_menu = true;
+        c.forget_channel(2);
+        assert!(c.gif_menu, "пропал другой канал");
+        // человек сам перешёл в канал 2 — панель теперь его, как и раньше
+        c.show_channel(2);
+        c.forget_channel(1);
+        assert!(c.gif_menu);
+        c.forget_channel(2);
+        assert!(!c.gif_menu);
+    }
+
+    /// ЛС (и обычные каналы): удаление сообщения не выгружает вложения и не закрывает открытую картинку.
+    #[test]
+    fn dm_delete_keeps_attachments() {
+        let (_rt, mut c) = filled();
+        c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 });
+        assert!(ids(&c).is_empty() && c.msg_menu.is_none() && c.delete_confirm.is_none());
+        assert_eq!(c.lightbox, Some(50));
+        assert!(matches!(c.images.get(&50), Some(Img::Ready(_))));
+        assert!(c.gifs.contains_key(&50) && c.anims.contains_key("50@64x64"));
+    }
+
+    /// Но если канал пропал, выгружаются и вложения уже удалённых сообщений.
+    #[test]
+    fn gone_channel_drops_attachments_of_deleted_messages() {
+        let (_rt, mut c) = filled();
+        c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 });
+        c.forget_channel(1);
+        assert!(c.images.is_empty() && c.gifs.is_empty() && c.lightbox.is_none());
+        assert!(!c.anims.contains_key("50@64x64"));
+    }
+
+    /// ЛС: до открытия и во время загрузки сообщения не хранятся, в том числе пока раскладки не загружены.
+    #[test]
+    fn dm_is_not_stored_before_load() {
+        for early in [true, false] {
+            let (_rt, mut c) = chat();
+            if !early {
+                c.end_early();
+            }
+            c.on_server(&ServerEvent::MessageCreated { message: msg(8) });
+            assert!(!c.logs.contains_key(&1), "ЛС ещё не открыта");
+            c.open(1);
+            c.on_server(&ServerEvent::MessageCreated { message: msg(9) });
+            history(&mut c, 0, vec![msg(7)]);
+            c.end_early();
+            assert_eq!(ids(&c), [7]);
+            c.on_server(&ServerEvent::MessageCreated { message: msg(10) });
+            assert_eq!(ids(&c), [7, 10]);
+        }
+    }
+
+    /// ЛС: отправленное до загрузки истории остаётся в ленте, и полная страница его не вытесняет.
+    #[test]
+    fn dm_sent_message_survives_history_load() {
+        let (_rt, mut c) = chat();
+        c.end_early();
+        c.drafts.entry(1).or_default().text = "x".into();
+        c.send(1);
+        let local = c.logs[&1].outbox[0].local;
+        c.tx.send(Ev::Sent { channel: 1, generation: 0, local, res: Ok(msg(5)) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert_eq!(ids(&c), [5]);
+        let page = limits::HISTORY_PAGE as i64;
+        history(&mut c, 0, (100..100 + page).map(msg).collect());
+        assert_eq!(ids(&c).len() as i64, page + 1);
+        assert_eq!(ids(&c)[0], 5);
+    }
+
+    /// Файл, который ещё готовится, переживает смену доступа к истории (как и черновик), но не пропажу канала.
+    #[test]
+    fn attach_survives_history_change() {
+        let (_rt, mut c) = chat();
+        let attach = |c: &mut Chat, generation| {
+            let res = vec![Ok(Prepared { bytes: vec![1], thumb: None, size: [0, 0], name: "f".into() })];
+            c.tx.send(Ev::Attach { channel: 1, generation, res }).unwrap();
+            assert!(c.next_event().is_none());
+            c.drafts.get(&1).map_or(0, |d| d.images.len())
+        };
+        c.clear_history(1);
+        assert_eq!(attach(&mut c, 0), 1);
+        c.reload_history(1);
+        assert_eq!(attach(&mut c, 0), 2);
+        c.forget_channel(1);
+        assert_eq!(attach(&mut c, 0), 0, "канал пропал");
+        assert_eq!(attach(&mut c, 1), 1, "выбран уже после возвращения доступа");
     }
 }

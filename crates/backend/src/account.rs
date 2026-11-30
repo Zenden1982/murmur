@@ -122,11 +122,15 @@ pub async fn delete_account(
             return Err(AppError::BadRequest("вы единственный администратор инстанса".into()));
         }
     }
-    let mut tx = state.inner.db.begin().await?;
+    // Сначала чтение, потом запись: право записи берётся сразу, иначе чужая запись между ними сорвала бы удаление.
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    // после удаления узнать его серверы будет неоткуда
+    let servers: Vec<i64> =
+        sqlx::query_scalar("SELECT server_id FROM server_members WHERE user_id = ?").bind(user.id).fetch_all(&mut *tx).await?;
     sqlx::query("UPDATE messages SET author_id = 0 WHERE author_id = ?").bind(user.id).execute(&mut *tx).await?;
     sqlx::query("UPDATE attachments SET uploader_id = 0 WHERE uploader_id = ?").bind(user.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM users WHERE id = ?").bind(user.id).execute(&mut *tx).await?;
-    tx.commit().await?;
+    crate::access::commit(&state, tx, servers, async { Ok(()) }).await?;
     state.inner.auth_limiter.refund(limiter_key(ip));
     tracing::info!(user_id = user.id, name = %user.name, "account deleted");
     Ok(StatusCode::NO_CONTENT)

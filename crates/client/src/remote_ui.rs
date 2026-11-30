@@ -4,9 +4,12 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, Frame, Id, Margin, Pos2,
 use egui_phosphor::regular as ph;
 
 use crate::kit::{self, ButtonKind};
+use crate::remote::draw::{LIFE, Stroke as Line};
+use crate::remote::draw_overlay::{line_width, outline_width};
+use crate::remote::engine::DrawAct;
 use crate::remote::geom::to_norm;
 use crate::remote::guest::GuestPhase;
-use crate::remote::proto::{Btn, InputEv, Level};
+use crate::remote::proto::{Btn, InputEv, Level, unquant};
 use crate::theme as t;
 use crate::voice::{Cmd, VoiceHandle, VoiceState};
 
@@ -30,14 +33,58 @@ pub fn pointer_color(name: &str) -> Color32 {
 }
 
 /// Подписи кнопок зрителя по состоянию доступа.
-pub fn guest_buttons(phase: &GuestPhase, upgrade_pending: bool) -> Vec<&'static str> {
-    match phase {
+pub fn guest_buttons(phase: &GuestPhase, upgrade_pending: bool, draw_ok: bool, drawing: bool) -> Vec<&'static str> {
+    let granted = matches!(phase, GuestPhase::Granted { .. });
+    if granted && drawing {
+        return vec!["Закончить", "Не исчезать", "Стереть"];
+    }
+    let mut v = match phase {
         GuestPhase::Idle => vec!["Попросить управление"],
         GuestPhase::Requested { .. } => Vec::new(),
         GuestPhase::Granted { controlling: true, .. } => vec!["Вернуть указку"],
         GuestPhase::Granted { .. } if upgrade_pending => Vec::new(),
         GuestPhase::Granted { .. } => vec!["Взять управление"],
+    };
+    if granted && draw_ok {
+        v.push("Рисовать");
     }
+    v
+}
+
+/// Плитка маленькая: подписи короче, в рисовании имя и «В эфире» скрыты.
+pub const SMALL_TILE: f32 = 200.0;
+/// Сколько места справа внизу занимают кнопки самой плитки (видны при наведении).
+const TILE_BUTTONS: f32 = 190.0;
+
+/// Первая подпись, которая помещается в `max`; если ни одна — последняя (самая короткая).
+fn caption_choice(widths: &[f32], max: f32) -> usize {
+    widths.iter().position(|w| *w <= max).unwrap_or(widths.len().saturating_sub(1))
+}
+
+/// Поднять ряд кнопок, чтобы кнопки плитки не легли поверх. В рисовании их нет; одна кнопка — на прежнем месте.
+fn row_lift(row: f32, tile: f32, count: usize, drawing: bool) -> bool {
+    !drawing && count > 1 && row / 2.0 + TILE_BUTTONS > tile / 2.0
+}
+
+const PILL_GAP: f32 = 8.0;
+
+/// Ряд кнопок по центру: смещения их середин от середины ряда. None — не помещаются в `max`.
+fn pill_row(widths: &[f32], max: f32) -> Option<Vec<f32>> {
+    let total = widths.iter().sum::<f32>() + PILL_GAP * widths.len().saturating_sub(1) as f32;
+    if total > max {
+        return None;
+    }
+    let mut x = -total / 2.0;
+    Some(
+        widths
+            .iter()
+            .map(|w| {
+                let c = x + w / 2.0;
+                x += w + PILL_GAP;
+                c
+            })
+            .collect(),
+    )
 }
 
 fn name_of(vs: &VoiceState, id: &str) -> String {
@@ -57,10 +104,12 @@ fn chip(painter: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: C
     r
 }
 
+const PILL_PAD: egui::Vec2 = vec2(26.0, 14.0);
+
 /// Кнопка-пилюля поверх видео.
 fn pill(ui: &Ui, center: Pos2, text: &str, id: Id, accent: bool) -> (egui::Response, Rect) {
     let galley = ui.painter().layout_no_wrap(text.to_string(), t::semibold(13.5), ON_VIDEO);
-    let rect = Rect::from_center_size(center, galley.size() + vec2(26.0, 14.0));
+    let rect = Rect::from_center_size(center, galley.size() + PILL_PAD);
     let resp = ui.interact(rect, id, Sense::click());
     let hot = resp.hovered();
     let fill = match (accent, hot) {
@@ -100,6 +149,102 @@ pub fn draw_pointers(painter: &egui::Painter, vr: Rect, streamer: &str, vs: &Voi
     }
 }
 
+/// Не больше скруглённых поворотов в одной линии.
+const MAX_ROUND: usize = 200;
+
+/// Одна линия: тёмная обводка, поверх — цвет рисующего; концы и резкие повороты скруглены.
+fn draw_line(painter: &egui::Painter, vr: Rect, line: &Line, color: Color32, alpha: f32) {
+    let pts: Vec<Pos2> = line
+        .pts
+        .iter()
+        .map(|p| {
+            let (x, y) = unquant(*p);
+            vr.min + vec2(x * vr.width(), y * vr.height())
+        })
+        .collect();
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return };
+    let mut round = vec![*first, *last];
+    // у обычных линий резких поворотов немного; сплошной зигзаг рисуем без скруглений, чтобы не тормозить
+    let sharp = pts.windows(3).filter(|w| (w[1] - w[0]).normalized().dot((w[2] - w[1]).normalized()) < 0.85).map(|w| w[1]);
+    round.extend(sharp.take(MAX_ROUND));
+    let width = line_width(vr.height());
+    let dark = Color32::from_black_alpha(150);
+    for (w, c) in [(outline_width(width), dark), (width, color)] {
+        let c = c.gamma_multiply(alpha);
+        painter.add(Shape::line(pts.clone(), Stroke::new(w, c)));
+        for p in &round {
+            painter.circle_filled(*p, w / 2.0, c);
+        }
+    }
+}
+
+/// Рисунки (и свои) поверх трансляции `streamer`.
+fn draw_lines(painter: &egui::Painter, vr: Rect, streamer: &str, vs: &VoiceState) {
+    let Some(view) = vs.rc_draw.get(streamer) else { return };
+    let painter = painter.with_clip_rect(vr.intersect(painter.clip_rect()));
+    let now = std::time::Instant::now();
+    for (who, line) in &view.strokes {
+        let alpha = line.alpha(now);
+        if alpha > 0.0 {
+            draw_line(&painter, vr, line, pointer_color(&name_of(vs, who)), alpha);
+        }
+        // до начала исчезания кадры не нужны, потом — 30 в секунду
+        if let Some(end) = line.ended.filter(|_| !line.keep && alpha > 0.0) {
+            let wait = LIFE.saturating_sub(now.saturating_duration_since(end));
+            painter.ctx().request_repaint_after(wait.max(std::time::Duration::from_millis(33)));
+        }
+    }
+}
+
+/// Мышь в режиме рисования → действия, строго в порядке событий (быстрый штрих умещается в один кадр).
+/// `held` — линия начата; `free` — в этой точке можно начать линию или закончить режим (не кнопка, не другое окно).
+fn draw_acts(events: &[egui::Event], held: &mut bool, vr: Rect, free: &dyn Fn(Pos2) -> bool) -> Vec<DrawAct> {
+    use egui::PointerButton::{Primary, Secondary};
+    let mut out = Vec::new();
+    for e in events {
+        match *e {
+            egui::Event::PointerButton { pos, button: Primary, pressed: true, .. } if free(pos) => {
+                if let Some((x, y)) = to_norm(vr, pos) {
+                    *held = true;
+                    out.push(DrawAct::Down { x, y });
+                }
+            }
+            egui::Event::PointerButton { pos, button: Primary, pressed: false, .. } if *held => {
+                if let Some((x, y)) = to_norm(vr, pos) {
+                    out.push(DrawAct::Move { x, y });
+                }
+                *held = false;
+                out.push(DrawAct::Up);
+            }
+            egui::Event::PointerButton { pos, button: Secondary, pressed: true, .. } if free(pos) => out.push(DrawAct::Mode(false)),
+            egui::Event::PointerMoved(pos) if *held => match to_norm(vr, pos) {
+                Some((x, y)) => out.push(DrawAct::Move { x, y }),
+                None => {
+                    // ушли за край картинки
+                    *held = false;
+                    out.push(DrawAct::Up);
+                }
+            },
+            egui::Event::PointerGone if *held => {
+                *held = false;
+                out.push(DrawAct::Up);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Рисование закончили нажатием правой кнопки (`started` — в этом кадре): до её отпускания включительно
+/// плитка не должна принять её за свой правый щелчок (окошко громкости). true — клики плитки не обрабатывать.
+fn swallow_right(ctx: &egui::Context, streamer: &str, started: bool) -> bool {
+    let id = Id::new(("rc-right-exit", streamer));
+    let eating = started || ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let down = ctx.input(|i| i.pointer.secondary_down());
+    ctx.data_mut(|d| d.insert_temp(id, eating && down));
+    eating
+}
+
 fn btn_of(b: egui::PointerButton) -> Btn {
     match b {
         egui::PointerButton::Primary => Btn::L,
@@ -123,9 +268,29 @@ fn wheel_units(unit: egui::MouseWheelUnit, d: f32) -> i16 {
 /// Слой поверх просматриваемой трансляции: указки, кнопки доступа, указка/управление.
 /// Возвращает `true`, если мышь над видео сейчас управляет ПК друга (плитке нельзя реагировать на клики).
 pub fn guest_layer(ui: &mut Ui, rect: Rect, vr: Rect, streamer: &str, vs: &VoiceState, voice: &VoiceHandle, hovered: bool) -> bool {
+    let mut right_exit = false;
+    let captured = guest_layer_inner(ui, rect, vr, streamer, vs, voice, hovered, &mut right_exit);
+    swallow_right(ui.ctx(), streamer, right_exit) || captured
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guest_layer_inner(
+    ui: &mut Ui,
+    rect: Rect,
+    vr: Rect,
+    streamer: &str,
+    vs: &VoiceState,
+    voice: &VoiceHandle,
+    hovered: bool,
+    right_exit: &mut bool,
+) -> bool {
     let painter = ui.painter().clone();
+    draw_lines(&painter, vr, streamer, vs);
     draw_pointers(&painter, vr, streamer, vs);
     let view = vs.rc_guest.get(streamer);
+    let draw_ok = view.is_some_and(|v| v.draw_ok);
+    let drawing = view.is_some_and(|v| v.drawing);
+    let keep = view.is_some_and(|v| v.keep);
     let phase = view.map(|v| v.phase.clone()).unwrap_or(GuestPhase::Idle);
     let upgrade = view.is_some_and(|v| v.upgrade_pending);
     let controlling = matches!(phase, GuestPhase::Granted { controlling: true, .. });
@@ -135,19 +300,30 @@ pub fn guest_layer(ui: &mut Ui, rect: Rect, vr: Rect, streamer: &str, vs: &Voice
 
     // состояние — подписью сверху
     let top = pos2(vr.center().x, vr.top() + 14.0);
+    let small = rect.height() < SMALL_TILE;
+    // место — без значка «В эфире» справа вверху (на маленькой плитке в рисовании его нет)
+    let caption_room = rect.width() - if small && drawing { 16.0 } else { 200.0 };
+    let caption = |icon: &str, full: &str, short: &str| {
+        let texts = [format!("{icon}  {full}"), format!("{icon}  {short}"), icon.to_string()];
+        let width = |s: &String| painter.layout_no_wrap(s.clone(), t::semibold(13.0), ON_VIDEO).size().x + 18.0;
+        let i = caption_choice(&texts.each_ref().map(width), caption_room);
+        chip(&painter, top, Align2::CENTER_TOP, &texts[i], ON_VIDEO);
+    };
     match &phase {
+        GuestPhase::Granted { .. } if drawing => {
+            caption(ph::PENCIL_SIMPLE, "Рисуешь · правая кнопка мыши — закончить", "Рисуешь");
+        }
         GuestPhase::Requested { .. } => {
             chip(&painter, top, Align2::CENTER_TOP, &format!("{}  Ждём ответа друга…", ph::HOURGLASS), ON_VIDEO);
         }
         GuestPhase::Granted { controlling: true, .. } => {
             let v = view.expect("granted");
-            let text = if v.paused {
-                format!("{}  Друг двигает мышь — управление на паузе", ph::PAUSE)
+            if v.paused {
+                caption(ph::PAUSE, "Друг двигает мышь — управление на паузе", "Пауза");
             } else {
                 let lay = if v.layout.is_empty() { String::new() } else { format!(" · раскладка {}", v.layout) };
-                format!("{}  Ты управляешь{lay} · правый Ctrl — вернуть указку", ph::CURSOR_CLICK)
-            };
-            chip(&painter, top, Align2::CENTER_TOP, &text, ON_VIDEO);
+                caption(ph::CURSOR_CLICK, &format!("Ты управляешь{lay} · правый Ctrl — вернуть указку"), "Ты управляешь");
+            }
         }
         GuestPhase::Granted { .. } if upgrade => {
             chip(&painter, top, Align2::CENTER_TOP, &format!("{}  Ждём разрешения на управление…", ph::HOURGLASS), ON_VIDEO);
@@ -162,20 +338,46 @@ pub fn guest_layer(ui: &mut Ui, rect: Rect, vr: Rect, streamer: &str, vs: &Voice
     let mut blocked: Vec<Rect> = Vec::new();
     let menu_id = Id::new(("rc-menu", streamer));
     let mut menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
-    if hovered || controlling || menu_open {
+    if hovered || controlling || drawing || menu_open {
         let c = pos2(rect.center().x, rect.bottom() - 30.0);
-        for label in guest_buttons(&phase, upgrade) {
-            let (icon, accent) = match label {
-                "Попросить управление" => (ph::HAND_POINTING, false),
-                "Взять управление" => (ph::CURSOR_CLICK, true),
-                _ => (ph::ARROW_U_UP_LEFT, false),
-            };
-            let (resp, r) = pill(ui, c, &format!("{icon}  {label}"), Id::new(("rc-btn", streamer, label)), accent);
+        let items: Vec<(&str, &str, bool)> = guest_buttons(&phase, upgrade, draw_ok, drawing)
+            .into_iter()
+            .map(|label| match label {
+                "Попросить управление" => (label, ph::HAND_POINTING, false),
+                "Взять управление" => (label, ph::CURSOR_CLICK, true),
+                "Рисовать" => (label, ph::PENCIL_SIMPLE, false),
+                "Закончить" => (label, ph::CHECK, true),
+                "Не исчезать" => (label, ph::PUSH_PIN, keep),
+                "Стереть" => (label, ph::ERASER, false),
+                _ => (label, ph::ARROW_U_UP_LEFT, false),
+            })
+            .collect();
+        let width = |text: String| painter.layout_no_wrap(text, t::semibold(13.5), ON_VIDEO).size().x + PILL_PAD.x;
+        let full: Vec<f32> = items.iter().map(|(l, i, _)| width(format!("{i}  {l}"))).collect();
+        // на маленькой плитке — только значки с подсказками (одна кнопка — всегда с подписью, как раньше)
+        let room = if items.len() > 1 { rect.width() - 24.0 } else { f32::INFINITY };
+        let row = pill_row(&full, room);
+        let compact = row.is_none();
+        let widths = if compact { items.iter().map(|(_, i, _)| width(i.to_string())).collect() } else { full };
+        let offsets = row.or_else(|| pill_row(&widths, f32::INFINITY)).unwrap_or_default();
+        let total = widths.iter().sum::<f32>() + PILL_GAP * widths.len().saturating_sub(1) as f32;
+        let c = if row_lift(total, rect.width(), items.len(), drawing) { c - vec2(0.0, 44.0) } else { c };
+        for ((label, icon, accent), dx) in items.into_iter().zip(offsets) {
+            let text = if compact { icon.to_string() } else { format!("{icon}  {label}") };
+            let (mut resp, r) = pill(ui, c + vec2(dx, 0.0), &text, Id::new(("rc-btn", streamer, label)), accent);
+            if compact {
+                resp = resp.on_hover_text(label);
+            }
             blocked.push(r);
             if resp.clicked() {
+                let draw = |act| send(Cmd::RcDraw { identity: sid.clone(), act });
                 match label {
                     "Попросить управление" => menu_open = !menu_open,
                     "Взять управление" => send(Cmd::RcTake { identity: sid.clone(), on: true }),
+                    "Рисовать" => draw(DrawAct::Mode(true)),
+                    "Закончить" => draw(DrawAct::Mode(false)),
+                    "Не исчезать" => draw(DrawAct::Keep(!keep)),
+                    "Стереть" => draw(DrawAct::Clear),
                     _ => send(Cmd::RcTake { identity: sid.clone(), on: false }),
                 }
             }
@@ -198,6 +400,10 @@ pub fn guest_layer(ui: &mut Ui, rect: Rect, vr: Rect, streamer: &str, vs: &Voice
     }
     ui.ctx().data_mut(|d| d.insert_temp(menu_id, menu_open));
 
+    let held_id = Id::new(("rc-draw-held", streamer));
+    if !drawing {
+        ui.ctx().data_mut(|d| d.remove::<bool>(held_id));
+    }
     if !granted {
         return false;
     }
@@ -205,6 +411,22 @@ pub fn guest_layer(ui: &mut Ui, rect: Rect, vr: Rect, streamer: &str, vs: &Voice
     let hover = ui.ctx().pointer_hover_pos().filter(|p| !blocked.iter().any(|r| r.contains(*p)));
     if let Some((x, y)) = hover.and_then(|p| to_norm(vr, p)) {
         send(Cmd::RcPointer { identity: sid.clone(), x, y });
+    }
+    if drawing {
+        let over_tile = ui.rect_contains_pointer(rect);
+        let free = |pos: Pos2| over_tile && rect.contains(pos) && !blocked.iter().any(|r| r.contains(pos));
+        let mut held = ui.ctx().data(|d| d.get_temp::<bool>(held_id).unwrap_or(false));
+        let events = ui.input(|i| i.events.clone());
+        for act in draw_acts(&events, &mut held, vr, &free) {
+            *right_exit |= act == DrawAct::Mode(false);
+            send(Cmd::RcDraw { identity: sid.clone(), act });
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(held_id, held));
+        let over = hover.is_some_and(|p| vr.contains(p));
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        return over;
     }
     if !controlling {
         return false;
@@ -276,7 +498,7 @@ pub fn host_dialog(ctx: &egui::Context, vs: &VoiceState, voice: &VoiceHandle) {
                     ui.label(RichText::new(format!("{}  {name} просит {what}", ph::HAND_POINTING)).font(t::bold(16.0)).color(t::p().text));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Указка — второй курсор на твоём экране, ничего не нажимает. Управление — мышь и клавиатура. Забрать в любой момент: Ctrl+Alt+Пробел.")
+                        RichText::new("Указка — второй курсор на твоём экране: ничего не нажимает, но ей можно рисовать поверх экрана. Управление — мышь и клавиатура. Забрать в любой момент: Ctrl+Alt+Пробел.")
                             .size(13.0)
                             .color(t::p().text_muted),
                     );
@@ -331,6 +553,9 @@ pub fn host_bar(ctx: &egui::Context, vs: &VoiceState, voice: &VoiceHandle) {
                         if h.no_overlay {
                             ui.label(RichText::new("· указка на экране недоступна (нужна Windows 10 2004+)").color(t::p().text_muted).size(13.0));
                         }
+                        if h.drawings && kit::button(ui, ButtonKind::Secondary, "Стереть рисунки", Some(ph::ERASER)).clicked() {
+                            voice.send(Cmd::RcHostClearDrawings);
+                        }
                         if kit::button(ui, ButtonKind::Danger, "Забрать", None).on_hover_text("Ctrl+Alt+Пробел — с любого окна").clicked() {
                             voice.send(Cmd::RcRevokeAll);
                         }
@@ -357,6 +582,59 @@ pub fn notice(ctx: &egui::Context, vs: &VoiceState) {
         });
 }
 
+/// Отладка вёрстки (MURMUR_DEMO=1 + MURMUR_DEMO_WATCH=1): MURMUR_DEMO_DRAW=ready — кнопки при управлении, draw — режим
+/// рисования с линиями, host — плашка стримера с рисунками, ask — запрос доступа. С приставкой big- (big-ready, big-draw) трансляция крупно.
+#[cfg(debug_assertions)]
+pub fn demo_draw(vs: &mut VoiceState) {
+    use crate::remote::draw::Board;
+    use crate::remote::engine::{RcGuestView, RcHostView};
+    use crate::remote::proto::{DrawOp, Session, quant};
+    let Ok(what) = std::env::var("MURMUR_DEMO_DRAW") else { return };
+    let what = what.trim_start_matches("big-").to_string();
+    match what.as_str() {
+        "ask" => vs.rc_host.pending = vec![("mayuri".into(), Level::Control)],
+        "host" => {
+            vs.rc_host = RcHostView {
+                controller: Some("mayuri".into()),
+                pointers: vec!["mayuri".into()],
+                drawings: true,
+                ..Default::default()
+            };
+        }
+        _ => {
+            let drawing = what == "draw";
+            for id in vs.watching.clone() {
+                let phase = GuestPhase::Granted { level: Level::Control, session: Session(String::new()), controlling: true };
+                let view = RcGuestView {
+                    phase,
+                    layout: "RU".into(),
+                    paused: false,
+                    upgrade_pending: false,
+                    draw_ok: true,
+                    drawing,
+                    keep: drawing,
+                };
+                vs.rc_guest.insert(id.clone(), view);
+                if !drawing {
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                let mut b = Board::default();
+                let mut line = |who: &str, id: u32, pts: Vec<(f32, f32)>| {
+                    let p: Vec<_> = pts.into_iter().map(|(x, y)| quant(x, y)).collect();
+                    b.apply(who, &DrawOp::Start { id, keep: true, p: p[0] }, now);
+                    b.apply(who, &DrawOp::Points { id, p }, now);
+                };
+                let circle = (0..=40).map(|i| i as f32 * std::f32::consts::TAU / 40.0);
+                line("tester", 1, circle.map(|a| (0.35 + 0.12 * a.cos(), 0.45 + 0.2 * a.sin())).collect());
+                line("tester", 2, vec![(0.2, 0.2)]);
+                line("mayuri", 1, vec![(0.85, 0.75), (0.6, 0.5), (0.68, 0.5), (0.6, 0.5), (0.61, 0.62)]);
+                vs.rc_draw.insert(id, b.view());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,14 +646,112 @@ mod tests {
     }
 
     #[test]
+    fn guest_buttons_with_drawing() {
+        let g = |controlling| GuestPhase::Granted { level: Level::Control, session: s(), controlling };
+        assert_eq!(guest_buttons(&g(false), false, true, false), vec!["Взять управление", "Рисовать"]);
+        assert_eq!(guest_buttons(&g(true), false, true, false), vec!["Вернуть указку", "Рисовать"]);
+        assert_eq!(guest_buttons(&g(false), true, true, false), vec!["Рисовать"], "ждём управления — рисовать можно");
+        for c in [false, true] {
+            assert_eq!(guest_buttons(&g(c), false, true, true), vec!["Закончить", "Не исчезать", "Стереть"]);
+        }
+        // доступа нет — рисования нет, что бы ни говорил флаг
+        assert_eq!(guest_buttons(&GuestPhase::Idle, false, true, true), vec!["Попросить управление"]);
+        assert!(guest_buttons(&GuestPhase::Requested { level: Level::Pointer }, false, true, true).is_empty());
+    }
+
+    fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() }
+    }
+
+    /// Быстрый штрих: нажали, провели и отпустили за один кадр — это линия, а не точка.
+    #[test]
+    fn quick_flick_is_a_line() {
+        use egui::PointerButton::Primary;
+        let vr = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        let mut held = false;
+        let ev = [
+            button(pos2(10.0, 10.0), Primary, true),
+            egui::Event::PointerMoved(pos2(50.0, 10.0)),
+            button(pos2(90.0, 10.0), Primary, false),
+            egui::Event::PointerMoved(pos2(95.0, 10.0)),
+        ];
+        let acts = draw_acts(&ev, &mut held, vr, &|_| true);
+        assert_eq!(
+            acts,
+            vec![
+                DrawAct::Down { x: 0.1, y: 0.1 },
+                DrawAct::Move { x: 0.5, y: 0.1 },
+                DrawAct::Move { x: 0.9, y: 0.1 },
+                DrawAct::Up
+            ]
+        );
+        assert!(!held);
+        // нажатие над кнопкой линию не начинает; уход за край заканчивает
+        assert!(draw_acts(&ev[..2], &mut held, vr, &|_| false).is_empty());
+        let out = [button(pos2(10.0, 10.0), Primary, true), egui::Event::PointerMoved(pos2(150.0, 10.0)), egui::Event::PointerMoved(pos2(50.0, 10.0))];
+        assert_eq!(draw_acts(&out, &mut held, vr, &|_| true), vec![DrawAct::Down { x: 0.1, y: 0.1 }, DrawAct::Up]);
+        let right = [button(pos2(10.0, 10.0), egui::PointerButton::Secondary, true)];
+        assert_eq!(draw_acts(&right, &mut held, vr, &|_| true), vec![DrawAct::Mode(false)]);
+    }
+
+    /// Вышли из рисования правой кнопкой: до её отпускания (включительно) плитка не реагирует, потом — как обычно.
+    #[test]
+    fn right_button_exit_is_swallowed_until_release() {
+        let ctx = egui::Context::default();
+        let at = pos2(10.0, 10.0);
+        let frame = |events: Vec<egui::Event>, started: bool| {
+            let mut eaten = false;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                eaten = swallow_right(ui.ctx(), "st", started);
+            });
+            out.textures_delta.clear();
+            eaten
+        };
+        let right = egui::PointerButton::Secondary;
+        assert!(!frame(vec![egui::Event::PointerMoved(at)], false));
+        assert!(frame(vec![button(at, right, true)], true));
+        assert!(frame(vec![], false), "кнопка ещё нажата");
+        assert!(frame(vec![button(at, right, false)], false), "кадр отпускания");
+        assert!(!frame(vec![], false));
+        assert!(!frame(vec![button(at, right, true)], false), "обычный правый клик не трогаем");
+    }
+
+    #[test]
+    fn caption_fits_or_shortens() {
+        let w = [200.0, 90.0, 30.0];
+        assert_eq!(caption_choice(&w, 250.0), 0);
+        assert_eq!(caption_choice(&w, 120.0), 1);
+        assert_eq!(caption_choice(&w, 40.0), 2);
+        assert_eq!(caption_choice(&w, 5.0), 2, "совсем нет места — хотя бы значок");
+    }
+
+    /// Кнопки плитки (справа внизу, до 190 px) не должны ложиться на наши.
+    #[test]
+    fn row_lifts_above_tile_buttons() {
+        assert!(!row_lift(330.0, 730.0, 2, false), "большая плитка — места хватает");
+        assert!(row_lift(86.0, 233.0, 2, false));
+        assert!(!row_lift(133.0, 233.0, 3, true), "рисуем — кнопок плитки нет");
+        assert!(!row_lift(190.0, 233.0, 1, false), "одна кнопка — как раньше");
+    }
+
+    #[test]
+    fn pill_row_compacts() {
+        // 100 + 8 + 60 = 168: центры от середины ряда
+        assert_eq!(pill_row(&[100.0, 60.0], 168.0), Some(vec![-34.0, 54.0]));
+        assert_eq!(pill_row(&[100.0, 60.0], 167.0), None, "не помещается — только значки");
+        assert_eq!(pill_row(&[100.0], 300.0), Some(vec![0.0]));
+        assert_eq!(pill_row(&[], 300.0), Some(vec![]));
+    }
+
+    #[test]
     fn guest_buttons_by_phase() {
-        assert_eq!(guest_buttons(&GuestPhase::Idle, false), vec!["Попросить управление"]);
-        assert!(guest_buttons(&GuestPhase::Requested { level: Level::Pointer }, false).is_empty());
+        assert_eq!(guest_buttons(&GuestPhase::Idle, false, false, false), vec!["Попросить управление"]);
+        assert!(guest_buttons(&GuestPhase::Requested { level: Level::Pointer }, false, false, false).is_empty());
         let ptr = GuestPhase::Granted { level: Level::Pointer, session: s(), controlling: false };
-        assert_eq!(guest_buttons(&ptr, false), vec!["Взять управление"]);
-        assert!(guest_buttons(&ptr, true).is_empty());
+        assert_eq!(guest_buttons(&ptr, false, false, false), vec!["Взять управление"]);
+        assert!(guest_buttons(&ptr, true, false, false).is_empty());
         let ctl = GuestPhase::Granted { level: Level::Control, session: s(), controlling: true };
-        assert_eq!(guest_buttons(&ctl, false), vec!["Вернуть указку"]);
+        assert_eq!(guest_buttons(&ctl, false, false, false), vec!["Вернуть указку"]);
     }
 
     #[test]

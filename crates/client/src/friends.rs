@@ -563,7 +563,7 @@ impl Friends {
                     ui.label(RichText::new("вы рядом").size(12.5).color(p.text_muted));
                 }
                 Some((_, c)) => {
-                    if kit::button(ui, ButtonKind::Primary, "Присоединиться", None).clicked() {
+                    if cx.model.can_connect(c) && kit::button(ui, ButtonKind::Primary, "Присоединиться", None).clicked() {
                         acts.push(Act::Join((*c).clone()));
                     }
                 }
@@ -656,7 +656,7 @@ impl Friends {
                     ui.add_space(6.0);
                     if cx.my_voice.is_some_and(|m| m.id == c.id) {
                         ui.label(RichText::new("Вы здесь").size(12.5).color(p.accent_text));
-                    } else if kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", ui.available_width(), true).clicked() {
+                    } else if cx.model.can_connect(c) && kit::button_wide(ui, ButtonKind::Primary, "Присоединиться", ui.available_width(), true).clicked() {
                         acts.push(Act::Join(c.clone()));
                     }
                 });

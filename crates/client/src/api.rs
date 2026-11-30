@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use proto::{
-    Attachment, AuthResponse, Ban, Category, Channel, ChannelLayout, CreateInviteRequest, ErrorBody, Invite,
+    AccessInfo, AccessPatch, AccessTarget, Attachment, AuthResponse, Ban, Category, Channel, ChannelLayout, CreateInviteRequest, ErrorBody, Invite,
     InvitePreview, JoinResponse, LoginRequest, Member, Message, RegisterRequest, SendMessageRequest, Server, User,
     VoiceRoster,
 };
@@ -34,6 +34,15 @@ impl ApiError {
 
     pub fn is_unauthorized(&self) -> bool {
         self.code == "unauthorized"
+    }
+
+    /// Текст для человека: пояснение бэкенда (почему нельзя или что не так), а если его нет — общий.
+    pub fn explain(&self) -> String {
+        let mut chars = self.detail.chars();
+        match chars.next() {
+            Some(c) if matches!(self.code.as_str(), "validation" | "forbidden") => c.to_uppercase().chain(chars).collect(),
+            _ => self.message.clone(),
+        }
     }
 }
 
@@ -609,13 +618,12 @@ impl Api {
         self.call::<(), _>(Method::DELETE, &format!("/channels/{id}"), None).await
     }
 
-    pub async fn create_category(&self, server: i64, name: &str) -> ApiResult<Category> {
-        let body = proto::CategoryRequest { name: name.to_string() };
-        self.call(Method::POST, &format!("/servers/{server}/categories"), Some(&body)).await
+    pub async fn create_category(&self, server: i64, body: &proto::CategoryRequest) -> ApiResult<Category> {
+        self.call(Method::POST, &format!("/servers/{server}/categories"), Some(body)).await
     }
 
     pub async fn rename_category(&self, id: i64, name: &str) -> ApiResult<ChannelLayout> {
-        let body = proto::CategoryRequest { name: name.to_string() };
+        let body = proto::CategoryRequest { name: name.to_string(), private: false };
         self.call(Method::PATCH, &format!("/categories/{id}"), Some(&body)).await
     }
 
@@ -630,6 +638,61 @@ impl Api {
     /// Кто сейчас в голосовых каналах сервера.
     pub async fn voice(&self, server: i64) -> ApiResult<Vec<VoiceRoster>> {
         self.call::<(), _>(Method::GET, &format!("/servers/{server}/voice"), None).await
+    }
+}
+
+/// Чьи права настраиваются: канала или категории.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessObject {
+    Channel(i64),
+    Category(i64),
+}
+
+impl AccessObject {
+    fn path(self) -> String {
+        match self {
+            Self::Channel(id) => format!("/channels/{id}"),
+            Self::Category(id) => format!("/categories/{id}"),
+        }
+    }
+}
+
+fn target_path(obj: AccessObject, target: AccessTarget) -> String {
+    match target {
+        AccessTarget::Role(id) => format!("{}/access/role/{id}", obj.path()),
+        AccessTarget::User(id) => format!("{}/access/user/{id}", obj.path()),
+    }
+}
+
+/// Права каналов и категорий (роли, этап 2). Все изменения возвращают новое состояние.
+impl Api {
+    pub async fn access(&self, obj: AccessObject) -> ApiResult<AccessInfo> {
+        self.call::<(), _>(Method::GET, &format!("{}/access", obj.path()), None).await
+    }
+
+    /// Меняются только указанные биты.
+    pub async fn patch_access(&self, obj: AccessObject, target: AccessTarget, patch: &AccessPatch) -> ApiResult<AccessInfo> {
+        self.call(Method::PATCH, &target_path(obj, target), Some(patch)).await
+    }
+
+    /// Убрать роль или человека из точных настроек.
+    pub async fn delete_access(&self, obj: AccessObject, target: AccessTarget) -> ApiResult<AccessInfo> {
+        self.call::<(), _>(Method::DELETE, &target_path(obj, target), None).await
+    }
+
+    /// Переключатель «Закрытый канал» / «Закрытая категория».
+    pub async fn set_private(&self, obj: AccessObject, private: bool) -> ApiResult<AccessInfo> {
+        self.call(Method::PUT, &format!("{}/private", obj.path()), Some(&proto::PrivateRequest { private })).await
+    }
+
+    /// Заменить права канала правами его категории и снова связать их.
+    pub async fn sync_access(&self, channel: i64) -> ApiResult<AccessInfo> {
+        self.call::<(), _>(Method::POST, &format!("/channels/{channel}/access/sync"), None).await
+    }
+
+    /// Кто видит канал (id участников).
+    pub async fn viewers(&self, channel: i64) -> ApiResult<Vec<i64>> {
+        self.call::<(), _>(Method::GET, &format!("/channels/{channel}/viewers"), None).await
     }
 }
 
@@ -668,6 +731,25 @@ mod tests {
         assert_eq!(normalize_invite("k7pm q4xx yyzz extra"), "K7PMQ4XXYYZZ");
         assert_eq!(format_invite("K7PMQ4XXYYZZ"), "K7PM-Q4XX-YYZZ");
         assert_eq!(format_invite("K7PMQ"), "K7PM-Q");
+    }
+
+    #[test]
+    fn access_paths() {
+        assert_eq!(AccessObject::Channel(5).path(), "/channels/5");
+        assert_eq!(AccessObject::Category(6).path(), "/categories/6");
+        assert_eq!(target_path(AccessObject::Channel(5), AccessTarget::Role(7)), "/channels/5/access/role/7");
+        assert_eq!(target_path(AccessObject::Category(6), AccessTarget::User(8)), "/categories/6/access/user/8");
+    }
+
+    #[test]
+    fn explain_prefers_backend_reason() {
+        let text = |status, error: &str, message: &str| humanize(status, Some(ErrorBody { error: error.into(), message: message.into() })).explain();
+        assert_eq!(text(StatusCode::FORBIDDEN, "forbidden", "у этого человека нет доступа к каналу"), "У этого человека нет доступа к каналу");
+        assert_eq!(text(StatusCode::FORBIDDEN, "forbidden", ""), "Недостаточно прав.");
+        assert_eq!(text(StatusCode::UNPROCESSABLE_ENTITY, "validation", "название: от 1 до 32 символов"), "Название: от 1 до 32 символов");
+        // остальные коды — общий текст: их сообщения не для людей
+        assert_eq!(text(StatusCode::NOT_FOUND, "not_found", "не найдено здесь"), "Не найдено.");
+        assert_eq!(humanize(StatusCode::FORBIDDEN, None).explain(), "Ошибка сервера (403 Forbidden).");
     }
 
     #[test]

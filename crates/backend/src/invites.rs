@@ -97,10 +97,11 @@ pub async fn join(State(state): State<AppState>, user: AuthUser, Path(code): Pat
     if p::member(&state.inner.db, sid, user.id).await.is_ok() {
         return Ok(Json(servers::server_for(&state.inner.db, sid, user.id).await?));
     }
-    if p::is_banned(&state.inner.db, sid, user.id).await? {
+    // Бан проверяется в той же транзакции, что и вступление, и право записи берётся сразу: иначе бан мог бы попасть между ними.
+    let mut tx = state.inner.db.begin_with("BEGIN IMMEDIATE").await?;
+    if p::is_banned(&mut *tx, sid, user.id).await? {
         return Err(AppError::Banned);
     }
-    let mut tx = state.inner.db.begin().await?;
     let used = sqlx::query(
         "UPDATE invites SET uses_left = uses_left - 1
          WHERE code = ? AND revoked = 0 AND uses_left > 0 AND (expires_at IS NULL OR expires_at > ?)",
@@ -122,7 +123,7 @@ pub async fn join(State(state): State<AppState>, user: AuthUser, Path(code): Pat
         .execute(&mut *tx)
         .await;
     match inserted {
-        Ok(_) => tx.commit().await?,
+        Ok(_) => commit_join(&state, tx, sid, user.id).await?,
         // Параллельный запрос уже добавил этого человека — без списания и без ошибки.
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
             drop(tx);
@@ -131,18 +132,31 @@ pub async fn join(State(state): State<AppState>, user: AuthUser, Path(code): Pat
         Err(e) => return Err(e.into()),
     }
     tracing::info!(server_id = sid, user_id = user.id, "joined server by invite");
-    // Вступление уже состоялось: сбой рассылки не должен превращать успех в 500.
-    if let Err(e) = announce_join(&state, sid, user.id).await {
-        tracing::warn!(server_id = sid, user_id = user.id, "announce_join после вступления: {e:?}");
-    }
     Ok(Json(servers::server_for(&state.inner.db, sid, user.id).await?))
 }
 
-/// Новичку — сервер (сначала, чтобы его поток начал получать события сервера), остальным — участник.
-pub(crate) async fn announce_join(state: &AppState, server_id: i64, user_id: i64) -> AppResult<()> {
-    let server = servers::server_for(&state.inner.db, server_id, user_id).await?;
-    crate::events::publish(state, crate::events::Audience::User(user_id), proto::ServerEvent::ServerUpserted { server });
-    servers::publish_member(state, server_id, user_id).await
+/// Записать вступление. Новичку — сервер (сначала, чтобы его поток начал получать события сервера), остальным —
+/// участник; затем пересчёт доступа. Сбой рассылки — только в лог: он не должен превращать успех в 500.
+pub(crate) async fn commit_join(
+    state: &AppState,
+    tx: sqlx::Transaction<'static, sqlx::Sqlite>,
+    server_id: i64,
+    user_id: i64,
+) -> AppResult<()> {
+    let st = state.clone();
+    let publish = async move {
+        let sent: AppResult<()> = async {
+            let server = servers::server_for(&st.inner.db, server_id, user_id).await?;
+            crate::events::publish(&st, crate::events::Audience::User(user_id), proto::ServerEvent::ServerUpserted { server });
+            servers::publish_member(&st, server_id, user_id).await
+        }
+        .await;
+        if let Err(e) = sent {
+            tracing::warn!(server_id, user_id, "рассылка о вступлении: {e:?}");
+        }
+        Ok(())
+    };
+    crate::access::commit(state, tx, vec![server_id], publish).await
 }
 
 // ---------------------------------------------------------------- совместимость 0.2.x (сервер №1)

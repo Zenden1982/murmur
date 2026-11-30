@@ -34,7 +34,7 @@ type PreviewRes = Result<InvitePreview, (bool, String)>;
 enum Ev {
     /// `since` — `Model::seq` в момент запроса.
     All { since: u64, res: ApiResult<Vec<Loaded>> },
-    One(ApiResult<Loaded>),
+    One { since: u64, res: ApiResult<Loaded> },
     Created(Result<Server, String>),
     Joined(Result<Server, String>),
     Preview { code: String, res: PreviewRes },
@@ -203,10 +203,18 @@ impl ServersUi {
         });
     }
 
-    /// Перечитать один сервер (после вступления, при ошибке перетаскивания).
-    pub fn reload_one(&self, server: Server) {
+    /// Перечитать один сервер (после вступления или если ответ общей загрузки устарел); `since` — `Model::seq()` сейчас.
+    pub fn reload_one(&self, server: Server, since: u64) {
         let api = self.api.clone();
-        self.spawn(async move { Ev::One(load_one(&api, server).await) });
+        self.spawn(async move { Ev::One { since, res: load_one(&api, server).await } });
+    }
+
+    /// Положить загруженное в модель; если раскладка успела устареть — загрузить этот сервер ещё раз.
+    fn apply_loaded(&self, model: &mut Model, people: &mut People, since: u64, l: Loaded) {
+        let server = l.server.clone();
+        if !put(model, people, since, l) {
+            self.reload_one(server, model.seq());
+        }
     }
 
     pub fn poll(&mut self, model: &mut Model, people: &mut People) -> PollOut {
@@ -216,9 +224,13 @@ impl ServersUi {
                 Ev::All { since, res: Ok(list) } => {
                     // сервер удалили, пока шёл запрос — его данные не возвращаем
                     let list: Vec<Loaded> = list.into_iter().filter(|l| model.accept_snapshot(since, l.server.id)).collect();
-                    model.set_servers(list.iter().map(|l| l.server.clone()).collect());
+                    let stale = model.set_loaded_servers(since, list.iter().map(|l| l.server.clone()).collect());
                     for l in list {
-                        put(model, people, l);
+                        self.apply_loaded(model, people, since, l);
+                    }
+                    if stale {
+                        // весь список, а не только новые серверы: если какого-то уже и правда нет, свежий ответ его уберёт
+                        self.reload(model.seq());
                     }
                     self.load_error = None;
                     if !self.loaded_once {
@@ -226,14 +238,14 @@ impl ServersUi {
                         out.first_load = true;
                     }
                 }
-                Ev::All { res: Err(e), .. } | Ev::One(Err(e)) => {
+                Ev::All { res: Err(e), .. } | Ev::One { res: Err(e), .. } => {
                     out.unauthorized |= e.is_unauthorized();
                     self.load_error = Some(e.message);
                 }
-                Ev::One(Ok(l)) => {
+                Ev::One { since, res: Ok(l) } => {
                     // только если я всё ещё на сервере (могли выгнать, пока шёл запрос)
                     if model.server(l.server.id).is_some() {
-                        put(model, people, l);
+                        self.apply_loaded(model, people, since, l);
                     }
                 }
                 Ev::Created(ref res) | Ev::Joined(ref res) => {
@@ -253,7 +265,7 @@ impl ServersUi {
                                     d.created = true;
                                 }
                             }
-                            self.reload_one(server);
+                            self.reload_one(server, model.seq());
                         }
                         Err(e) => {
                             if let Some(d) = self.add.as_mut() {
@@ -302,7 +314,7 @@ impl ServersUi {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.add.is_some() || self.invite.is_some() || self.leave.is_some()
+        self.add.is_some() || self.invite.is_some() || self.leave.is_some() || self.crop.is_some()
     }
 
     fn ui_crop(&mut self, ctx: &egui::Context) {
@@ -636,21 +648,25 @@ impl ServersUi {
     }
 }
 
-fn put(model: &mut Model, people: &mut People, l: Loaded) {
+/// false — раскладка устарела, пока шёл запрос (см. `Model::set_loaded_layout`): она и состав голоса не применены.
+fn put(model: &mut Model, people: &mut People, since: u64, l: Loaded) -> bool {
     let id = l.server.id;
     for m in &l.members {
         people.learn(m.user.clone());
     }
     model.set_members(id, l.members);
-    if let Some(layout) = l.layout {
-        model.set_layout(id, layout);
+    if let Some(layout) = l.layout
+        && !model.set_loaded_layout(since, id, layout)
+    {
+        return false;
     }
     model.set_voice(id, l.voice);
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::initials;
+    use super::*;
 
     #[test]
     fn initials_from_words() {
@@ -658,5 +674,111 @@ mod tests {
         assert_eq!(initials("лаборатория"), "Л");
         assert_eq!(initials("  murmur  друзья  и  ещё"), "MД");
         assert_eq!(initials(""), "?");
+    }
+
+    fn loaded(channels: &[i64]) -> Loaded {
+        let ch = |id: &i64| proto::Channel {
+            id: *id,
+            name: format!("c{id}"),
+            kind: proto::ChannelKind::Text,
+            server_id: 1,
+            category_id: None,
+            position: 0,
+            user_limit: None,
+            my_perms: Some(perm::VIEW_CHANNEL),
+            private: false,
+            synced: false,
+        };
+        Loaded {
+            server: Server { id: 1, name: "s".into(), owner_id: 9, ..Default::default() },
+            layout: Some(proto::ChannelLayout { categories: vec![], channels: channels.iter().map(ch).collect() }),
+            members: vec![],
+            voice: vec![],
+        }
+    }
+
+    /// Ответ загрузки, начатой до последней раскладки: закрытый канал не возвращается ни при общей, ни при отдельной загрузке.
+    #[test]
+    fn stale_load_does_not_return_closed_channel() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let api = Api::new("http://127.0.0.1:9", None);
+        let mut ui = ServersUi::new(rt.handle().clone(), egui::Context::default(), api.clone());
+        let mut people = People::new(rt.handle().clone(), egui::Context::default(), api);
+        let mut m = Model::with_me(5);
+        ui.tx.send(Ev::All { since: m.seq(), res: Ok(vec![loaded(&[1, 2])]) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert_eq!(m.channels(1).len(), 2);
+        let since = m.seq();
+        m.apply(&proto::ServerEvent::LayoutChanged { server_id: 1, layout: loaded(&[2]).layout.unwrap() });
+        ui.tx.send(Ev::All { since, res: Ok(vec![loaded(&[1, 2])]) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert!(m.is_gone(1));
+        ui.tx.send(Ev::One { since, res: Ok(loaded(&[1, 2])) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert!(m.is_gone(1));
+        ui.tx.send(Ev::One { since: m.seq(), res: Ok(loaded(&[1, 2])) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert!(!m.is_gone(1), "свежий ответ применяется");
+    }
+
+    /// Загрузка началась, потом появился сервер 2 (с раскладкой или ещё без неё), а в ответе только сервер 1.
+    fn stale_list_without_new_server(with_layout: bool) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let api = Api::new("http://127.0.0.1:9", None).with_token(Some("t".into()));
+        let mut ui = ServersUi::new(rt.handle().clone(), egui::Context::default(), api.clone());
+        let mut people = People::new(rt.handle().clone(), egui::Context::default(), api);
+        let mut m = Model::with_me(5);
+        let since = m.seq();
+        let server = Server { id: 2, ..loaded(&[]).server };
+        m.apply(&proto::ServerEvent::ServerUpserted { server: server.clone() });
+        if with_layout {
+            m.apply(&proto::ServerEvent::LayoutChanged { server_id: 2, layout: loaded(&[7]).layout.unwrap() });
+        }
+        let tasks = rt.metrics().num_alive_tasks();
+        ui.tx.send(Ev::All { since, res: Ok(vec![loaded(&[1])]) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert!(m.server(2).is_some(), "новый сервер остался");
+        assert_eq!(m.channels(2).len(), usize::from(with_layout));
+        assert!(m.take_access_changes().is_empty() && !m.is_gone(7), "его каналы не пропадали");
+        assert_eq!(rt.metrics().num_alive_tasks(), tasks + 1, "список запрошен заново");
+        // свежий ответ: сервера и правда нет
+        ui.tx.send(Ev::All { since: m.seq(), res: Ok(vec![loaded(&[1])]) }).unwrap();
+        ui.poll(&mut m, &mut people);
+        assert!(m.server(2).is_none() && m.server(1).is_some());
+        assert_eq!(m.is_gone(7), with_layout);
+        assert_eq!(rt.metrics().num_alive_tasks(), tasks + 1, "больше ничего не запрашиваем");
+    }
+
+    #[test]
+    fn stale_list_keeps_new_server_with_layout() {
+        stale_list_without_new_server(true);
+    }
+
+    #[test]
+    fn stale_list_keeps_new_server_without_layout() {
+        stale_list_without_new_server(false);
+    }
+
+    #[test]
+    fn missing_server_is_removed() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let api = Api::new("http://127.0.0.1:9", None);
+        let mut ui = ServersUi::new(rt.handle().clone(), egui::Context::default(), api.clone());
+        let mut people = People::new(rt.handle().clone(), egui::Context::default(), api);
+        let mut m = Model::with_me(5);
+        for res in [Ok(vec![loaded(&[1])]), Ok(vec![])] {
+            ui.tx.send(Ev::All { since: m.seq(), res }).unwrap();
+            ui.poll(&mut m, &mut people);
+        }
+        assert!(m.servers.is_empty() && m.is_gone(1), "в свежем ответе сервера нет");
+        // сервер появился и пропал, пока шёл запрос, — устаревший ответ его не возвращает
+        let since = m.seq();
+        m.apply(&proto::ServerEvent::ServerUpserted { server: loaded(&[]).server });
+        m.apply(&proto::ServerEvent::ServerRemoved { server_id: 1 });
+        for res in [Ok(vec![]), Ok(vec![loaded(&[1])])] {
+            ui.tx.send(Ev::All { since, res }).unwrap();
+            ui.poll(&mut m, &mut people);
+            assert!(m.servers.is_empty());
+        }
     }
 }

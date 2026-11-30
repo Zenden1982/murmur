@@ -84,6 +84,8 @@ enum Msg {
     Legacy(Result<std::path::PathBuf, String>),
     /// Установщик для тихой переустановки как murmur.exe.
     Rename(Result<std::path::PathBuf, String>),
+    /// Ответ на «Позвать»: ошибка сервера показывается плашкой.
+    Summon(Result<(), String>),
 }
 
 #[derive(PartialEq)]
@@ -103,6 +105,8 @@ enum View {
     Dm(i64),
     /// Экран «Друзья».
     Friends,
+    /// Открытый текстовый канал пропал, а других на его сервере (id) не видно — «Нет доступных каналов».
+    NoChannels(i64),
 }
 
 #[derive(Default, Clone)]
@@ -237,6 +241,7 @@ pub struct App {
     servers: ServersUi,
     channel_list: ChannelsUi,
     server_settings: crate::server_settings::ServerSettings,
+    channel_settings: crate::channel_access_ui::ChannelSettings,
     avatar_crop: Option<crate::crop::CropDialog>,
     /// Канал, из которого уже вышли, потому что он пропал (чтобы не слать Leave каждый кадр).
     left_gone: Option<i64>,
@@ -308,6 +313,8 @@ pub struct App {
     members: crate::members_ui::Members,
     /// Меня позвали в голосовой канал: (кто, канал, когда).
     summon: Option<(proto::PublicUser, i64, Instant)>,
+    /// Почему не удалось позвать человека (плашка внизу, как у ошибок трансляции).
+    summon_error: Option<String>,
     /// Во что я играю (фоновая проверка), что сейчас и что последним ушло на сервер.
     activity: Option<crate::activity::Detector>,
     my_game: crate::activity::Game,
@@ -440,6 +447,7 @@ impl App {
         let servers = ServersUi::new(rt.handle().clone(), ctx.clone(), api.clone());
         let channel_list = ChannelsUi::new(rt.handle().clone(), ctx.clone(), api.clone());
         let server_settings = crate::server_settings::ServerSettings::new(rt.handle().clone(), ctx.clone(), api.clone());
+        let channel_settings = crate::channel_access_ui::ChannelSettings::new(rt.handle().clone(), ctx.clone(), api.clone());
         let updater = Updater::new(rt.handle().clone(), ctx.clone(), api.clone());
         let window = Window::from_cc(cc);
         desktop::mark_window(window);
@@ -502,6 +510,7 @@ impl App {
             servers,
             channel_list,
             server_settings,
+            channel_settings,
             avatar_crop: None,
             left_gone: None,
             rights_fix_at: None,
@@ -545,6 +554,7 @@ impl App {
             people,
             members,
             summon: None,
+            summon_error: None,
             activity: None,
             activity_failed: Default::default(),
             my_game: None,
@@ -636,15 +646,6 @@ impl App {
         let owner_id = if me_role.is_some() { 2 } else { 1 };
         let me_roles = vec![me_role.unwrap_or(4)];
         self.set_me(User { id: 1, name: "tester".into(), is_admin: false, display_name: Some("Тестер".into()), avatar: None, dm_from_servers: false, ..Default::default() });
-        let ch = |id: i64, name: &str, kind: ChannelKind, position: i32| proto::Channel {
-            id,
-            name: name.into(),
-            kind,
-            server_id: 1,
-            category_id: None,
-            position,
-            user_limit: None,
-        };
         self.model.set_servers(vec![proto::Server {
             id: 1,
             name: "Лаборатория".into(),
@@ -655,11 +656,12 @@ impl App {
             my_role_ids: me_roles.clone(),
             ..Default::default()
         }]);
-        // MURMUR_DEMO_DENY=send,attach,connect,speak,camera,stream — снять эти права у @everyone (запреты в интерфейсе)
+        // MURMUR_DEMO_DENY=view,send,attach,connect,speak,camera,stream — снять эти права у @everyone (запреты в интерфейсе)
         if let Ok(v) = std::env::var("MURMUR_DEMO_DENY") {
             use proto::perm;
             let deny = v.split(',').fold(0, |acc, w| {
                 acc | match w.trim() {
+                    "view" => perm::VIEW_CHANNEL,
                     "send" => perm::SEND_MESSAGES,
                     "attach" => perm::ATTACH_FILES,
                     "connect" => perm::CONNECT,
@@ -696,12 +698,24 @@ impl App {
             self.server_settings.open(&self.model, 1);
             self.server_settings.debug_member_roles(uid);
         }
-        self.channels = vec![
-            ch(3, "общий", ChannelKind::Text, 0),
-            ch(4, "учёба", ChannelKind::Text, 1),
-            ch(1, "General", ChannelKind::Voice, 2),
-            ch(2, "Тихая", ChannelKind::Voice, 3),
-        ];
+        let (layout, access) = crate::channel_demo::data(&self.model, 1);
+        self.model.set_layout(1, layout);
+        // замок рядом с числом людей и с непрочитанными
+        self.model.set_voice(1, vec![proto::VoiceRoster { channel_id: 7, user_ids: vec![2, 3] }]);
+        self.unread.set(vec![proto::UnreadChannel { channel_id: 8, server_id: Some(1), count: 120, last_message_id: 1 }], &Default::default());
+        self.channels = self.model.channels(1);
+        self.channel_list.set_demo();
+        self.channel_settings.set_demo(access);
+        // MURMUR_OPEN_CHANNEL_SETTINGS=<id канала>|cat:<id> — окно настроек канала или категории; его вид — см. ChannelSettings::open
+        if let Some(obj) = std::env::var("MURMUR_OPEN_CHANNEL_SETTINGS").ok().and_then(|v| crate::channel_access_ui::debug_object(&v)) {
+            self.channel_settings.open(obj, 1);
+        }
+        // MURMUR_OPEN_CREATE_CHANNEL=1, MURMUR_OPEN_CREATE_CATEGORY=1 — окно создания
+        for (var, category) in [("MURMUR_OPEN_CREATE_CHANNEL", false), ("MURMUR_OPEN_CREATE_CATEGORY", true)] {
+            if std::env::var_os(var).is_some() {
+                self.channel_list.debug_create(1, category);
+            }
+        }
         let msg = |id: i64, author: (i64, &str), content: &str, mins_ago: i64| proto::Message {
             id,
             channel_id: 3,
@@ -738,7 +752,10 @@ impl App {
         if std::env::var_os("MURMUR_OPEN_EMOJI").is_some() {
             self.chat.debug_open_emoji();
         }
-        self.chat.demo_seed(4, Vec::new());
+        // пустые ленты — чтобы открытый канал не запрашивал историю
+        for id in [4, 5, 8] {
+            self.chat.demo_seed(id, Vec::new());
+        }
         if let Some(id) = std::env::var("MURMUR_OPEN_TEXT").ok().and_then(|v| v.parse::<i64>().ok()) {
             self.view = View::Text(id);
         }
@@ -820,19 +837,69 @@ impl App {
         {
             self.view = View::Voice;
         }
+        // сервер сменился или на нём появился текстовый канал
+        if let View::NoChannels(server) = self.view {
+            self.view = first_text_view(&self.model, server);
+        }
     }
 
-    /// Сервер ушёл (кик, бан, удалён) или канал удалён — выйти из голоса самому, не дожидаясь сервера.
+    /// Доступ к каналам изменился (новая раскладка, ушёл с сервера) — убрать пропавшее, загрузить открывшееся.
+    /// Вызывается сразу после изменения модели, до следующего события.
+    fn sync_access(&mut self) {
+        use crate::model::AccessChange;
+        // ответ /unread мог прийти раньше раскладок и стереть счётчики каналов без истории — посчитать заново
+        let early = self.chat.set_live_only(self.model.live_only());
+        for m in &early {
+            self.unread.forget(m.channel_id);
+        }
+        for m in &early {
+            let server = self.model.channel_place(m.channel_id).map(|(s, _)| s.id);
+            self.unread.on_message(m, server, self.model.me);
+        }
+        let mut reread = false;
+        for change in self.model.take_access_changes() {
+            match change {
+                AccessChange::Gone(id) => self.on_channel_gone(id),
+                AccessChange::Gained(_) => reread = true,
+                AccessChange::HistoryLost(id) => {
+                    self.chat.clear_history(id);
+                    // дальше непрочитанные — только по новым сообщениям
+                    self.unread.forget(id);
+                }
+                AccessChange::HistoryGained(id) => {
+                    self.chat.reload_history(id);
+                    reread = true;
+                }
+            }
+        }
+        if reread {
+            self.dms.fetch_unread();
+        }
+        if self.servers.loaded_once() && !self.model.servers.iter().any(|s| self.model.needs_load(s.id)) {
+            self.chat.end_early();
+        }
+    }
+
+    fn on_channel_gone(&mut self, id: i64) {
+        self.view = view_after_gone(&self.model, self.view, id);
+        self.chat.forget_channel(id);
+        self.unread.forget(id);
+        self.mention_counts.remove(&id);
+        if self.summon.as_ref().is_some_and(|(_, ch, _)| *ch == id) {
+            self.summon = None;
+        }
+    }
+
+    /// Сервер ушёл (кик, бан, удалён) или канал удалён или закрыт — выйти из голоса самому, не дожидаясь сервера.
     fn leave_if_gone(&mut self, vs: &VoiceState) {
         if self.demo || !self.servers.loaded_once() {
             return;
         }
-        let active = matches!(vs.conn, Conn::Connecting | Conn::Connected | Conn::Reconnecting | Conn::Rejoining { .. });
         if vs.channel.as_ref().is_some_and(|ch| !self.model.voice_channel_gone(ch)) {
             self.left_gone = None;
         }
+        // и после отключения сервером: иначе на сцене остались бы название канала и «Повторить»
         if let Some(ch) = &vs.channel
-            && active
             && self.model.voice_channel_gone(ch)
             && self.left_gone != Some(ch.id)
         {
@@ -851,7 +918,8 @@ impl App {
     /// Право говорить/камеру/стрим сняли, пока я в голосе, — выключить у себя (бэкенд публикацию уже не пускает).
     /// Право говорить сменилось — сообщить движку голоса (он снимет или опубликует микрофон).
     fn enforce_voice_rights(&mut self, vs: &VoiceState) {
-        if self.demo {
+        // из пропавшего канала уже выходим (`leave_if_gone`)
+        if self.demo || vs.channel.as_ref().is_some_and(|c| self.model.voice_channel_gone(c)) {
             return;
         }
         let rights = VoiceRights::of(&self.model, vs.channel.as_ref());
@@ -919,6 +987,7 @@ impl App {
         self.members.set_api(api.clone());
         self.game_sent = None;
         self.summon = None;
+        self.summon_error = None;
         self.dms.set_api(api.clone());
         self.groupcalls.set_api(api.clone());
         self.call_picker = None;
@@ -926,6 +995,7 @@ impl App {
         self.servers.set_api(api.clone());
         self.channel_list.set_api(api.clone());
         self.server_settings.set_api(api.clone());
+        self.channel_settings.set_api(api.clone());
         self.model = Default::default();
         self.updater.set_api(api.clone());
         self.view = View::Voice;
@@ -1097,6 +1167,11 @@ impl App {
                 Msg::Preview(code, res) => {
                     self.login.preview = Some((code, res));
                 }
+                Msg::Summon(res) => {
+                    if let Err(e) = res {
+                        self.summon_error = Some(e);
+                    }
+                }
                 Msg::Rename(res) => match res {
                     Ok(path) => self.rename_installer = Some(path),
                     Err(e) => log::warn!("переустановка как murmur.exe: установщик не скачан: {e} — попробую при следующем запуске"),
@@ -1226,7 +1301,7 @@ impl App {
     fn sync_read(&mut self, focused: bool) {
         let open = match self.view {
             View::Text(id) | View::Dm(id) => Some(id),
-            View::Voice | View::Friends => None,
+            View::Voice | View::Friends | View::NoChannels(_) => None,
         };
         if focused
             && let Some(id) = open
@@ -1894,6 +1969,10 @@ impl App {
                     self.pip.force();
                 }
             }
+            crate::remote_ui::demo_draw(&mut vs);
+            if std::env::var("MURMUR_DEMO_DRAW").is_ok_and(|v| v.starts_with("big-")) {
+                self.focus = vs.watching.first().cloned();
+            }
             self.demo_frames(ui, &vs);
         }
         #[cfg(debug_assertions)]
@@ -1919,7 +1998,7 @@ impl App {
         let text_channel = match self.view {
             View::Text(id) => self.channels.iter().find(|c| c.id == id).cloned(),
             View::Dm(id) => self.dms.get(id).map(crate::dms::chat_channel),
-            View::Voice | View::Friends => None,
+            View::Voice | View::Friends | View::NoChannels(_) => None,
         };
         // список участников справа — на сервере (голос или текстовый канал), если включён
         let members_server = match self.view {
@@ -1930,7 +2009,18 @@ impl App {
         // отладка (скриншоты): MURMUR_DEMO_MEMBERS=1 — список участников и в демо
         let demo_members = cfg!(debug_assertions) && self.demo && std::env::var_os("MURMUR_DEMO_MEMBERS").is_some();
         let members_server = if demo_members { Some(1) } else { members_server };
-        if let Some(sid) = members_server.filter(|_| self.settings.members_open && (!self.demo || demo_members)) {
+        let members_server = members_server.filter(|_| self.settings.members_open && (!self.demo || demo_members));
+        // канал для списка: открытый текстовый, иначе голосовой на сцене; чужой сервер или старый бэкенд — все участники
+        let panel_channel = members_server.and_then(|sid| {
+            let stage = vs.channel.as_ref().filter(|c| self.view == View::Voice && !crate::dms::is_dm(c) && vs.conn != Conn::Idle);
+            let open = match self.view {
+                View::Text(id) => self.channels.iter().find(|c| c.id == id),
+                _ => stage,
+            };
+            open.map(|c| self.model.current(c)).filter(|c| c.server_id == sid)
+        });
+        self.members.set_channel(panel_channel, !self.demo && panel_channel.is_some_and(|c| self.model.supports_access(c)));
+        if let Some(sid) = members_server {
             let speaking: Vec<i64> = vs.peers.iter().filter(|p| p.speaking).filter_map(|p| p.identity.parse().ok()).collect();
             egui::Panel::right("members")
                 .exact_size(crate::members_ui::WIDTH)
@@ -1948,6 +2038,13 @@ impl App {
         if self.view == View::Friends {
             egui::CentralPanel::no_frame().frame(Frame::new().fill(t::p().bg).inner_margin(Margin::symmetric(28, 20))).show(ui, |ui| {
                 self.ui_friends_screen(ui, &vs);
+            });
+        } else if let View::NoChannels(_) = self.view {
+            egui::CentralPanel::no_frame().frame(Frame::new().fill(t::p().bg)).show(ui, |ui| {
+                let area = Rect::from_center_size(ui.max_rect().center(), vec2(420.0, 200.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                    kit::cat_state(ui, kit::Cat::Peek, "Нет доступных каналов", "", None);
+                });
             });
         } else {
         match text_channel {
@@ -1971,17 +2068,11 @@ impl App {
                             });
                         });
                 }
-                let modal = self.settings_open || self.picker.is_some() || self.popup.is_some() || self.update_open || self.servers.modal_open() || self.channel_list.modal_open() || self.server_settings.is_open();
+                let modal = self.window_open();
                 egui::CentralPanel::no_frame().frame(Frame::new().fill(t::p().bg)).show(ui, |ui| {
-                    let manage = !crate::dms::is_dm(&ch) && (self.model.is_owner(ch.server_id) || self.model.has_perm(ch.server_id, proto::perm::MANAGE_MESSAGES));
-                    self.chat.set_manage_messages(manage);
-                    let (send, attach, colors, in_server) = if crate::dms::is_dm(&ch) {
-                        (true, true, HashMap::new(), false)
-                    } else {
-                        let s = ch.server_id;
-                        (self.model.has_perm(s, proto::perm::SEND_MESSAGES), self.model.has_perm(s, proto::perm::ATTACH_FILES), self.model.name_colors(s), true)
-                    };
-                    self.chat.set_access(send, attach, colors, in_server);
+                    let in_server = !crate::dms::is_dm(&ch);
+                    let colors = if in_server { self.model.name_colors(ch.server_id) } else { HashMap::new() };
+                    self.chat.set_access(crate::chat::ChatRights::of(&self.model, &ch), colors, in_server);
                     self.chat.ui(ui, &ch, modal, &self.people);
                 });
             }
@@ -1999,8 +2090,9 @@ impl App {
         self.ui_summon(ui, &vs);
         self.ui_status_edit(ui.ctx());
         self.ui_calls(ui, &vs);
-        self.channel_list.dialogs(ui.ctx());
+        self.channel_list.dialogs(ui.ctx(), &self.model);
         self.server_settings.ui(ui.ctx(), &self.model, &self.people);
+        self.channel_settings.ui(ui.ctx(), &self.model, &self.people);
         self.ui_avatar_crop(ui.ctx());
         if self.settings_open {
             self.ui_settings(ui, &vs);
@@ -2010,6 +2102,23 @@ impl App {
         }
         self.ui_pip(ui, &vs);
         self.report_views(&vs);
+    }
+
+    /// Поверх экрана открыто окно: клавиши — ему, а не чату и не просмотру трансляции. Подтверждения внутри настроек
+    /// закрыты их флагами, свои окна чата (удаление, картинка) он учитывает сам.
+    fn window_open(&self) -> bool {
+        self.settings_open
+            || self.picker.is_some()
+            || self.popup.is_some()
+            || self.update_open
+            || self.legacy
+            || self.status_edit.is_some()
+            || self.call_picker.is_some()
+            || self.avatar_crop.is_some()
+            || self.servers.modal_open()
+            || self.channel_list.modal_open()
+            || self.server_settings.is_open()
+            || self.channel_settings.is_open()
     }
 
     /// Перерисовка ради волны речи: до 30 к/с и только пока кто-то говорит (или волна ещё затухает), окно на виду
@@ -2360,7 +2469,7 @@ impl App {
     }
 
     fn ui_channel_list(&mut self, ui: &mut Ui, vs: &VoiceState) {
-        if self.demo || self.model.active.is_none() {
+        if self.model.active.is_none() {
             self.ui_channel_list_plain(ui, vs);
             return;
         }
@@ -2371,7 +2480,7 @@ impl App {
         let before = self.settings.collapsed_categories.clone();
         let open_text = match self.view {
             View::Text(id) => Some(id),
-            View::Voice | View::Dm(_) | View::Friends => None,
+            View::Voice | View::Dm(_) | View::Friends | View::NoChannels(_) => None,
         };
         let cx = channels_ui::ListCtx {
             model: &self.model,
@@ -2387,6 +2496,7 @@ impl App {
         }
         if let Some(m) = moved {
             self.model.set_layout(m.server, m.layout);
+            self.sync_access();
             self.sync_channels();
         }
         match pick {
@@ -2399,6 +2509,7 @@ impl App {
                 self.view = View::Voice;
             }
             Some(channels_ui::Pick::Text(id)) => self.view = View::Text(id),
+            Some(channels_ui::Pick::Settings(obj, server)) => self.channel_settings.open(obj, server),
             Some(channels_ui::Pick::Profile(uid, at)) => self.members.open_card(uid, at, self.model.active),
             Some(channels_ui::Pick::PeerVolume(identity, at)) => {
                 if let Some(p) = vs.peers.iter().find(|p| p.identity == identity).cloned() {
@@ -2409,7 +2520,7 @@ impl App {
         }
     }
 
-    /// Без серверов (или демо): плоский список, как до фазы 9.1.
+    /// Без серверов: плоский список, как до фазы 9.1.
     fn ui_channel_list_plain(&mut self, ui: &mut Ui, vs: &VoiceState) {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.add_space(6.0);
@@ -2432,7 +2543,7 @@ impl App {
         for ch in voice {
             let active = vs.channel.as_ref().is_some_and(|c| c.id == ch.id);
             let count = if active && vs.conn == Conn::Connected { Some(vs.peers.len().to_string()) } else { None };
-            let connect = active || self.model.server(ch.server_id).is_none() || self.model.has_perm(ch.server_id, proto::perm::CONNECT);
+            let connect = active || self.model.server(ch.server_id).is_none() || self.model.can_in(&ch, proto::perm::CONNECT);
             let row = kit::row(ui, ph::SPEAKER_HIGH, &ch.name, active, count.as_deref(), connect);
             let row = if connect { row } else { row.on_hover_text("Нет права подключаться") };
             if row.clicked() && connect {
@@ -2898,11 +3009,16 @@ impl App {
 
     fn send_summon(&mut self, channel_id: i64, user_id: i64) {
         let api = self.api.clone();
-        self.rt.spawn(async move {
-            if let Err(e) = api.summon(channel_id, user_id).await {
-                log::warn!("позвать {user_id} в канал {channel_id}: {e}");
-            }
-        });
+        self.spawn(
+            async move {
+                let res = api.summon(channel_id, user_id).await;
+                if let Err(e) = &res {
+                    log::warn!("позвать {user_id} в канал {channel_id}: {e}");
+                }
+                res.map_err(|e| e.explain())
+            },
+            Msg::Summon,
+        );
     }
 
     /// Карточка профиля (поповер).
@@ -2954,7 +3070,7 @@ impl App {
                             ui.label(RichText::new(server).size(12.5).color(p.text_muted));
                         });
                         ui.add_space(12.0);
-                        join = kit::button(ui, kit::ButtonKind::Primary, "Присоединиться", None).clicked();
+                        join = self.model.can_connect(&ch) && kit::button(ui, kit::ButtonKind::Primary, "Присоединиться", None).clicked();
                         close = kit::icon_button(ui, ph::X, kit::IconState::Normal, "Скрыть").clicked();
                     });
                 });
@@ -3047,7 +3163,7 @@ impl App {
                 ui.painter().hline(r.x_range().expand(24.0), r.bottom(), Stroke::new(1.0, t::p().border));
                 let text_ch = match self.view {
                     View::Text(id) => self.channels.iter().find(|c| c.id == id).map(|c| c.name.clone()),
-                    View::Voice | View::Dm(_) | View::Friends => None,
+                    View::Voice | View::Dm(_) | View::Friends | View::NoChannels(_) => None,
                 };
                 if self.view == View::Friends {
                     ui.horizontal_centered(|ui| {
@@ -3083,7 +3199,7 @@ impl App {
                             ui.set_max_width(name_max);
                             ui.add(egui::Label::new(RichText::new(name).font(t::xbold(18.0))).truncate());
                         });
-                    } else {
+                    } else if !matches!(self.view, View::NoChannels(_)) {
                     match &vs.channel {
                         Some(ch) => {
                             let icon = if crate::dms::is_dm(ch) { ph::PHONE } else { ph::SPEAKER_HIGH };
@@ -3261,7 +3377,7 @@ impl App {
                 let msg = msg.clone();
                 let area = Rect::from_center_size(r.center(), vec2(520.0, 260.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                    let retry = vs.channel.is_some().then_some("Повторить");
+                    let retry = vs.channel.as_ref().is_some_and(|c| self.model.can_connect(c)).then_some("Повторить");
                     if kit::cat_state(ui, kit::Cat::Offline, "Связь пропала", &msg, retry)
                         && let Some(ch) = vs.channel.clone()
                     {
@@ -3498,15 +3614,20 @@ impl App {
         if big || hovered {
             painter.rect_stroke(rect, radius, Stroke::new(2.0, t::p().accent.gamma_multiply(if big { 0.6 } else { 1.0 })), StrokeKind::Inside);
         }
-        kit::live_badge(&painter, pos2(rect.right() - 12.0, rect.top() + 12.0));
-        chip(&painter, rect.left_bottom() + vec2(12.0, -12.0), Align2::LEFT_BOTTOM, &format!("{}  {}", ph::MONITOR, peer_name(&self.people, p)), ON_VIDEO);
+        // рисуем на маленькой плитке: имя и «В эфире» закрыли бы «Закончить» и подпись
+        let drawing = vs.rc_guest.get(&p.identity).is_some_and(|v| v.drawing);
+        if !(drawing && rect.height() < crate::remote_ui::SMALL_TILE) {
+            kit::live_badge(&painter, pos2(rect.right() - 12.0, rect.top() + 12.0));
+            chip(&painter, rect.left_bottom() + vec2(12.0, -12.0), Align2::LEFT_BOTTOM, &format!("{}  {}", ph::MONITOR, peer_name(&self.people, p)), ON_VIDEO);
+        }
 
         if p.is_local {
             return;
         }
         // Кнопки поверх видео (появляются при наведении).
         let mut act = None;
-        if rc_captured {
+        // в рисовании кнопок плитки нет нигде: иначе они лягут поверх «Закончить»
+        if rc_captured || drawing {
             return;
         }
         if watching && hovered {
@@ -3640,8 +3761,7 @@ impl App {
         if self.fullscreen && self.focus.is_none() {
             self.set_fullscreen(&ctx, false);
         }
-        let modal_open =
-            self.settings_open || self.picker.is_some() || self.popup.is_some() || self.update_open || self.servers.modal_open() || self.channel_list.modal_open() || self.server_settings.is_open() || self.chat.lightbox_open() || !self.on_call_screen(vs);
+        let modal_open = self.window_open() || self.chat.lightbox_open() || !self.on_call_screen(vs);
         let (f11, esc) = ui.input(|i| (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape)));
         if f11 && !modal_open {
             if self.fullscreen {
@@ -3683,6 +3803,7 @@ impl App {
         egui::CentralPanel::no_frame().frame(Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
             let r = ui.max_rect();
             let resp = ui.interact(r, Id::new("fs-video"), Sense::click());
+            let drawing = vs.rc_guest.get(&id).is_some_and(|v| v.drawing);
             let mut rc_captured = false;
             match self.video.frame(&id) {
                 Some(f) => {
@@ -3690,7 +3811,7 @@ impl App {
                     egui::Image::new(egui::load::SizedTexture::new(f.texture, vr.size())).paint_at(ui, vr);
                     self.mark_view(&id, vr, ui.ctx().pixels_per_point());
                     rc_captured = crate::remote_ui::guest_layer(ui, r, vr, &id, vs, &self.voice, !idle);
-                    if !idle {
+                    if !idle && !drawing {
                         chip(ui.painter(), r.left_top() + vec2(20.0, 20.0), Align2::LEFT_TOP, &format!("{}  {} · {}×{} · {:.0} к/с", ph::MONITOR, p.name, f.size[0], f.size[1], f.fps), ON_VIDEO);
                     }
                 }
@@ -3698,6 +3819,11 @@ impl App {
                     self.mark_view(&id, r, ui.ctx().pixels_per_point());
                     egui::Spinner::new().size(36.0).color(t::p().accent).paint_at(ui, Rect::from_center_size(r.center(), vec2(36.0, 36.0)));
                 }
+            }
+            // рисуем: громкость и кнопки полного экрана скрыты (иначе клик по ним оставлял бы линию), подсказка — только
+            // о рисовании; Esc по-прежнему выходит из полного экрана
+            if drawing {
+                return;
             }
             if idle {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -3765,6 +3891,28 @@ impl App {
     }
 
     fn ui_banner(&mut self, ui: &mut Ui, vs: &VoiceState) {
+        if let Some(n) = &self.summon_error {
+            let mut hide = false;
+            egui::Area::new(Id::new("summon-error"))
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_BOTTOM, vec2(130.0, -96.0))
+                .show(ui.ctx(), |ui| {
+                    let r = Frame::new()
+                        .fill(t::p().error_bg)
+                        .stroke(Stroke::new(1.0, t::p().error_border))
+                        .corner_radius(CornerRadius::same(255))
+                        .inner_margin(Margin::symmetric(16, 8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(format!("{}  Не удалось позвать: {n}   {}", ph::BELL_RINGING, ph::X)).color(t::p().danger_text).size(13.5));
+                        })
+                        .response
+                        .interact(Sense::click());
+                    hide = r.on_hover_text("Скрыть").clicked();
+                });
+            if hide {
+                self.summon_error = None;
+            }
+        }
         if let Some(n) = &vs.stream_notice {
             egui::Area::new(Id::new("stream-notice"))
                 .order(egui::Order::Foreground)
@@ -5460,19 +5608,23 @@ impl eframe::App for App {
             }
         }
         self.handle_msgs();
-        self.chat.poll();
         if let Some(r) = self.chat.take_recent_emoji() {
             self.settings.recent_emoji = r;
             self.settings.save();
         }
-        for u in self.chat.take_users() {
-            if let Some(me) = self.me.as_mut().filter(|m| m.id == u.id) {
-                me.display_name = u.display_name.clone();
-                me.avatar = u.avatar.clone();
+        while let Some(e) = self.chat.next_event() {
+            // событие пропавшего канала пришло позже раскладки без него — не показывать нигде
+            if !crate::model::accept_event(&self.model, &e) {
+                continue;
             }
-            self.people.learn(u);
-        }
-        for e in self.chat.take_events() {
+            self.chat.on_server(&e);
+            for u in self.chat.take_users() {
+                if let Some(me) = self.me.as_mut().filter(|m| m.id == u.id) {
+                    me.display_name = u.display_name.clone();
+                    me.avatar = u.avatar.clone();
+                }
+                self.people.learn(u);
+            }
             self.friends.on_event(&e);
             self.dms.on_event(&e);
             self.groupcalls.on_event(&e);
@@ -5501,6 +5653,10 @@ impl eframe::App for App {
             }
             if matches!(e, proto::ServerEvent::Hello | proto::ServerEvent::Resync) {
                 // поток (пере)открылся — дочитать, что могли пропустить
+                self.members.viewers_dirty_any();
+                for s in &self.model.servers {
+                    self.channel_settings.on_layout(s.id);
+                }
                 if self.screen == Screen::Main && !self.demo {
                     self.fetch_channels();
                     // сервер забывает игру, когда человек «не в сети»: после переподключения потока — отправить снова
@@ -5509,11 +5665,25 @@ impl eframe::App for App {
                 continue;
             }
             self.model.apply(&e);
+            // список справа — только видящие открытый канал: перечитать после всего, что меняет доступ
+            match &e {
+                proto::ServerEvent::LayoutChanged { server_id, .. }
+                | proto::ServerEvent::MemberUpserted { server_id, .. }
+                | proto::ServerEvent::MemberRemoved { server_id, .. } => self.members.viewers_dirty(*server_id),
+                proto::ServerEvent::ServerUpserted { server } => self.members.viewers_dirty(server.id),
+                _ => {}
+            }
+            if let proto::ServerEvent::LayoutChanged { server_id, .. } = &e {
+                self.channel_settings.on_layout(*server_id);
+            }
+            if matches!(e, proto::ServerEvent::LayoutChanged { .. } | proto::ServerEvent::ServerRemoved { .. }) {
+                self.sync_access();
+            }
             // вступил на сервер не из этого окна (другое окно, повторный вход) — дочитать каналы и людей
             if let proto::ServerEvent::ServerUpserted { server } = &e
                 && self.model.needs_load(server.id)
             {
-                self.servers.reload_one(server.clone());
+                self.servers.reload_one(server.clone(), self.model.seq());
             }
         }
         if self.friends.poll(&mut self.people) {
@@ -5528,7 +5698,7 @@ impl eframe::App for App {
         }
         self.members.poll(&mut self.model);
         self.sync_activity();
-        if let Some(id) = self.dms.poll(&mut self.unread, &mut self.people) {
+        if let Some(id) = self.dms.poll(&mut self.unread, &mut self.people, &self.model) {
             self.view = View::Dm(id);
         }
         // групповой звонок создан — войти в него (из звонка 1 на 1 это же закрывает старый)
@@ -5551,6 +5721,9 @@ impl eframe::App for App {
         self.channel_list.poll(&mut self.model);
         self.server_settings.poll(&mut self.model);
         let out = self.servers.poll(&mut self.model, &mut self.people);
+        // после загрузки раскладок: окно сверяется с самой новой
+        self.channel_settings.poll(&self.model);
+        self.sync_access();
         if out.unauthorized {
             self.logout();
         }
@@ -5662,6 +5835,7 @@ fn demo_state(time: f64) -> VoiceState {
             category_id: None,
             position: 0,
             user_limit: None,
+            my_perms: None, private: false, synced: false,
         }),
         peers: vec![
             peer("tester", true, false, false),
@@ -5840,6 +6014,24 @@ fn dock_icon_if(ui: &mut Ui, allowed: bool, icon: &str, style: DockStyle, tip: &
     ui.add_enabled_ui(allowed, |ui| kit::dock_icon(ui, icon, style, tip)).inner.on_disabled_hover_text(denied)
 }
 
+/// Куда перейти, когда пропал канал `gone`. Его сервер помнит модель, поэтому неважно, успел ли канал попасть в список
+/// на экране: за кадр может пропасть и тот, что открылся вместо прежнего. Канал уже вернулся — остаёмся в нём.
+fn view_after_gone(model: &crate::model::Model, view: View, gone: i64) -> View {
+    match model.gone_from(gone) {
+        Some(server) if view == View::Text(gone) => first_text_view(model, server),
+        _ => view,
+    }
+}
+
+/// Что показать вместо пропавшего текстового канала сервера `server`: первый видимый текстовый канал, нет таких —
+/// «Нет доступных каналов». Сервер уже не активен (я ушёл с него) — к сцене.
+fn first_text_view(model: &crate::model::Model, server: i64) -> View {
+    if model.active != Some(server) {
+        return View::Voice;
+    }
+    model.channels(server).iter().find(|c| c.kind == ChannelKind::Text).map_or(View::NoChannels(server), |c| View::Text(c.id))
+}
+
 /// Права в голосовом канале сервера: говорить, камера, трансляция. В ЛС, группах и вне канала — всё можно.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct VoiceRights {
@@ -5853,7 +6045,8 @@ impl VoiceRights {
         use proto::perm;
         match ch {
             Some(c) if !crate::dms::is_dm(c) && model.server(c.server_id).is_some() => {
-                let has = |p| model.has_perm(c.server_id, p);
+                // `c` — копия с момента входа: права с тех пор могли смениться
+                let has = |p| model.can_in(model.current(c), p);
                 Self { speak: has(perm::SPEAK), camera: has(perm::CAMERA), stream: has(perm::STREAM) }
             }
             _ => Self { speak: true, camera: true, stream: true },
@@ -6302,7 +6495,7 @@ mod rights_tests {
     use proto::{Channel, ChannelKind, Role, Server, perm};
 
     fn voice(server_id: i64) -> Channel {
-        Channel { id: 7, name: "v".into(), kind: ChannelKind::Voice, server_id, category_id: None, position: 0, user_limit: None }
+        Channel { id: 7, name: "v".into(), kind: ChannelKind::Voice, server_id, category_id: None, position: 0, user_limit: None, my_perms: None, private: false, synced: false }
     }
 
     /// @everyone без SPEAK и STREAM; моя роль «Стример» даёт STREAM.
@@ -6324,6 +6517,55 @@ mod rights_tests {
         let all = VoiceRights { speak: true, camera: true, stream: true };
         assert_eq!(VoiceRights::of(&model(vec![]), Some(&crate::dms::group_channel(3))), all, "групповой звонок — без ролей");
         assert_eq!(VoiceRights::of(&model(vec![]), None), all);
+    }
+
+    /// Права — из канала в раскладке, а не из копии, с которой заходили.
+    #[test]
+    fn voice_rights_from_current_channel() {
+        let joined = Channel { my_perms: Some(perm::ALL), ..voice(1) };
+        let mut m = model(vec![2]);
+        assert_eq!(VoiceRights::of(&m, Some(&joined)), VoiceRights { speak: true, camera: true, stream: true });
+        let now = Channel { my_perms: Some(perm::CONNECT | perm::SPEAK), ..voice(1) };
+        m.set_layout(1, proto::ChannelLayout { categories: vec![], channels: vec![now] });
+        assert_eq!(VoiceRights::of(&m, Some(&joined)), VoiceRights { speak: true, camera: false, stream: false });
+    }
+
+    /// Открытый канал пропал, а следом — и тот, что открылся вместо него.
+    #[test]
+    fn replacement_channel_gone_too() {
+        use super::{View, view_after_gone};
+        let ch = |id, kind| Channel { id, kind, ..voice(1) };
+        let set = |m: &mut Model, channels| m.set_layout(1, proto::ChannelLayout { categories: vec![], channels });
+        let mut m = model(vec![]);
+        set(&mut m, vec![ch(1, ChannelKind::Text)]);
+        set(&mut m, vec![ch(2, ChannelKind::Text), ch(3, ChannelKind::Text)]);
+        let view = view_after_gone(&m, View::Text(1), 1);
+        assert_eq!(view, View::Text(2));
+        set(&mut m, vec![ch(3, ChannelKind::Text)]);
+        let view = view_after_gone(&m, view, 2);
+        assert_eq!(view, View::Text(3));
+        assert_eq!(view_after_gone(&m, view, 2), view, "пропал не открытый канал");
+        set(&mut m, vec![ch(5, ChannelKind::Voice)]);
+        assert_eq!(view_after_gone(&m, view, 3), View::NoChannels(1));
+        // канал успел вернуться до разбора изменений — остаёмся в нём
+        set(&mut m, vec![ch(4, ChannelKind::Text), ch(9, ChannelKind::Text)]);
+        assert_eq!(view_after_gone(&m, View::Text(9), 9), View::Text(9));
+        m.apply(&proto::ServerEvent::ServerRemoved { server_id: 1 });
+        assert_eq!(view_after_gone(&m, View::Text(9), 9), View::Voice, "сервера больше нет");
+    }
+
+    #[test]
+    fn view_after_gone_channel() {
+        use super::{View, first_text_view};
+        let ch = |id, kind, position| Channel { id, kind, position, ..voice(1) };
+        let set = |m: &mut Model, channels| m.set_layout(1, proto::ChannelLayout { categories: vec![], channels });
+        let mut m = model(vec![]);
+        set(&mut m, vec![ch(3, ChannelKind::Text, 2), ch(4, ChannelKind::Text, 1), ch(5, ChannelKind::Voice, 0)]);
+        assert!(first_text_view(&m, 1) == View::Text(4), "первый текстовый по порядку показа");
+        set(&mut m, vec![ch(5, ChannelKind::Voice, 0)]);
+        assert!(first_text_view(&m, 1) == View::NoChannels(1), "текстовых нет");
+        m.apply(&proto::ServerEvent::ServerRemoved { server_id: 1 });
+        assert!(first_text_view(&m, 1) == View::Voice, "сервера больше нет");
     }
 
     #[test]

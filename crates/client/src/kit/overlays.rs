@@ -25,7 +25,12 @@ pub fn modal(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl 
     let resp = egui::Modal::new(Id::new(id)).frame(frame).backdrop_color(p.scrim).show(ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).font(t::xbold(19.0)).color(p.text));
+            // длинный заголовок обрезается: справа место под крестик
+            let room = ui.available_width() - 36.0 - ui.spacing().item_spacing.x;
+            ui.scope(|ui| {
+                ui.set_max_width(room);
+                ui.add(egui::Label::new(RichText::new(title).font(t::xbold(19.0)).color(p.text)).truncate());
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, egui_phosphor::regular::X, IconState::Normal, "Закрыть").clicked() {
                     close = true;

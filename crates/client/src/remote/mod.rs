@@ -5,6 +5,9 @@
 
 #[cfg(windows)]
 pub mod engine;
+pub mod draw;
+#[cfg(windows)]
+pub mod draw_overlay;
 pub mod geom;
 pub mod guest;
 pub mod host;

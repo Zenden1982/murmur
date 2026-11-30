@@ -15,7 +15,7 @@ use crate::{
     error::{AppError, AppResult},
     extract::{ApiJson, AuthUser},
     perm::{self as p, MemberCtx},
-    servers::{member_json, publish_member, publish_server, roles_of, validate_name},
+    servers::{member_json, commit_roles, publish_server, roles_of, validate_name},
 };
 
 /// Самый большой цвет роли (0xRRGGBB).
@@ -34,32 +34,11 @@ async fn role_row(db: impl sqlx::SqliteExecutor<'_>, server_id: i64, role_id: i6
             .fetch_optional(db)
             .await?;
     let (pos, perms, everyone) = row.ok_or(AppError::NotFound)?;
-    Ok((pos, perms as u32, everyone))
+    Ok((pos, p::mask(perms, role_id)?, everyone))
 }
 
 async fn role_json(db: &sqlx::SqlitePool, server_id: i64, role_id: i64) -> AppResult<Role> {
     roles_of(db, server_id).await?.into_iter().find(|r| r.id == role_id).ok_or(AppError::NotFound)
-}
-
-/// Пересчитать права в голосе всех, кто там на сервере, — в фоне: по запросу к LiveKit на человека,
-/// HTTP-ответ этого не ждёт.
-fn refresh_voice_later(state: &AppState, server_id: i64) {
-    let state = state.clone();
-    tokio::spawn(async move { crate::voice::refresh_server(&state, server_id).await });
-}
-
-/// Разослать высшую роль людям, у которых она поменялась (до → после).
-async fn publish_changed_members(state: &AppState, server_id: i64, before: &[(i64, i64)]) -> AppResult<()> {
-    let after: Vec<(i64, i64)> = sqlx::query_as("SELECT user_id, role_id FROM server_members WHERE server_id = ?")
-        .bind(server_id)
-        .fetch_all(&state.inner.db)
-        .await?;
-    for (uid, rid) in after {
-        if !before.contains(&(uid, rid)) {
-            publish_member(state, server_id, uid).await?;
-        }
-    }
-    Ok(())
 }
 
 /// `GET /servers/{id}/roles` — роли сверху вниз (@everyone последняя); видит любой участник.
@@ -82,7 +61,8 @@ pub async fn create(
     }
     let name = validate_name(&req.name, limits::ROLE_NAME_MAX, "название роли")?;
     let db = &state.inner.db;
-    let mut tx = db.begin().await?;
+    // Число ролей читаем в транзакции; право записи берётся сразу (см. update).
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_roles WHERE server_id = ? AND is_default = 0")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -115,8 +95,9 @@ pub async fn update(
 ) -> AppResult<Json<Role>> {
     let me = me_on(&state, id, &user).await?;
     let db = &state.inner.db;
-    // Позицию и права роли читаем в транзакции: параллельное удаление ролей сдвигает позиции.
-    let mut tx = db.begin().await?;
+    // Позицию и права роли читаем в транзакции: параллельное удаление ролей сдвигает позиции. Право записи берётся
+    // сразу, иначе чужая запись между чтением и записью сорвала бы правку.
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let (pos, old_perms, is_everyone) = role_row(&mut *tx, id, rid).await?;
     if !me.can_manage_role(pos) {
         return Err(AppError::Forbidden);
@@ -151,12 +132,13 @@ pub async fn update(
     if let Some(perms) = req.permissions {
         sqlx::query("UPDATE server_roles SET permissions = ? WHERE id = ?").bind(i64::from(perms)).bind(rid).execute(&mut *tx).await?;
     }
-    tx.commit().await?;
-    tracing::info!(server_id = id, by = user.id, role_id = rid, "role updated");
-    publish_server(&state, id).await?;
     if req.permissions.is_some_and(|p| p != old_perms) {
-        refresh_voice_later(&state, id);
+        commit_roles(&state, tx, id, Vec::new()).await?;
+    } else {
+        tx.commit().await?;
+        publish_server(&state, id).await?;
     }
+    tracing::info!(server_id = id, by = user.id, role_id = rid, "role updated");
     Ok(Json(role_json(db, id, rid).await?))
 }
 
@@ -165,7 +147,8 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser, Path((id, rid
     let me = me_on(&state, id, &user).await?;
     let db = &state.inner.db;
     // Позицию читаем в транзакции: иначе параллельное удаление другой роли сдвинуло бы её, и сдвиг ниже был бы неверным.
-    let mut tx = db.begin().await?;
+    // Право записи берётся сразу (см. update).
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let (pos, _, is_everyone) = role_row(&mut *tx, id, rid).await?;
     if !me.can_manage_role(pos) {
         return Err(AppError::Forbidden);
@@ -195,13 +178,9 @@ pub async fn delete(State(state): State<AppState>, user: AuthUser, Path((id, rid
         .bind(pos)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    tracing::info!(server_id = id, by = user.id, role_id = rid, holders = holders.len(), "role deleted");
-    publish_server(&state, id).await?;
-    for uid in holders {
-        publish_member(&state, id, uid).await?;
-    }
-    refresh_voice_later(&state, id);
+    let count = holders.len();
+    commit_roles(&state, tx, id, holders).await?;
+    tracing::info!(server_id = id, by = user.id, role_id = rid, holders = count, "role deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -244,11 +223,13 @@ pub async fn reorder(
     for &(uid, _) in &before {
         p::sync_top_role(&mut tx, id, uid).await?;
     }
-    tx.commit().await?;
+    let after: Vec<(i64, i64)> = sqlx::query_as("SELECT user_id, role_id FROM server_members WHERE server_id = ?")
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let moved: Vec<i64> = after.into_iter().filter(|m| !before.contains(m)).map(|(uid, _)| uid).collect();
+    commit_roles(&state, tx, id, moved).await?;
     tracing::info!(server_id = id, by = user.id, "roles reordered");
-    publish_server(&state, id).await?;
-    publish_changed_members(&state, id, &before).await?;
-    refresh_voice_later(&state, id);
     Ok(Json(roles_of(db, id).await?))
 }
 
@@ -313,10 +294,7 @@ pub async fn set_member_roles(
             .await?;
     }
     p::sync_top_role(&mut tx, id, uid).await?;
-    tx.commit().await?;
+    commit_roles(&state, tx, id, vec![uid]).await?;
     tracing::info!(server_id = id, by = user.id, user_id = uid, ?added, ?removed, "member roles set");
-    publish_server(&state, id).await?;
-    publish_member(&state, id, uid).await?;
-    crate::voice::refresh_member(&state, id, uid).await;
     Ok(Json(member_json(&state, id, uid).await?))
 }

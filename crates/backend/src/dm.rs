@@ -4,7 +4,11 @@
 //! (`/channels/{id}/messages`). Писать можно другу, а человеку с общего сервера — если он это разрешил
 //! (`users.dm_from_servers`) или сам начал диалог. Звонок — комната LiveKit `dm-{channel_id}`.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Mutex,
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -12,10 +16,11 @@ use axum::{
     http::StatusCode,
 };
 use livekit_api::access_token::{AccessToken, VideoGrants};
-use proto::{CallInfo, DmChannel, JoinResponse, OpenDmRequest, PublicUser, ReadRequest, ServerEvent, UnreadChannel, limits};
+use proto::{CallInfo, DmChannel, JoinResponse, OpenDmRequest, PublicUser, ReadRequest, ServerEvent, UnreadChannel, limits, perm};
 
 use crate::{
     AppState, LIVEKIT_TOKEN_TTL,
+    access::{Access, Object},
     error::{AppError, AppResult},
     events::{Audience, publish},
     extract::{ApiJson, AuthUser},
@@ -180,6 +185,7 @@ pub async fn open(State(state): State<AppState>, user: AuthUser, ApiJson(req): A
 // ---------------------------------------------------------------- непрочитанные
 
 /// `GET /unread` — каналы (текстовые моих серверов и ЛС), где есть непрочитанные чужие сообщения.
+/// На серверах — только каналы, где есть VIEW_CHANNEL и READ_HISTORY.
 pub async fn unread(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<Vec<UnreadChannel>>> {
     type Row = (i64, Option<i64>, i64, i64);
     let rows: Vec<Row> = sqlx::query_as(
@@ -202,8 +208,24 @@ pub async fn unread(State(state): State<AppState>, user: AuthUser) -> AppResult<
     .bind(user.id)
     .fetch_all(&state.inner.db)
     .await?;
+    // Один снимок на сервер, уже после выборки. С сервера ушёл или его удалили — его каналы не показываем.
+    let mut access: HashMap<i64, Option<Access>> = HashMap::new();
+    for sid in rows.iter().filter_map(|r| r.1) {
+        if let Entry::Vacant(e) = access.entry(sid) {
+            e.insert(match Access::read(&state.inner.db, sid).await {
+                Ok(a) => Some(a),
+                Err(AppError::NotFound) => None,
+                Err(err) => return Err(err),
+            });
+        }
+    }
+    let readable = |channel: i64, server: i64| {
+        let perms = access.get(&server).and_then(Option::as_ref).map_or(0, |a| a.perms(user.id, Object::Channel(channel)));
+        perm::has(perms, perm::VIEW_CHANNEL | perm::READ_HISTORY)
+    };
     Ok(Json(
         rows.into_iter()
+            .filter(|(channel_id, server_id, ..)| server_id.is_none_or(|sid| readable(*channel_id, sid)))
             .map(|(channel_id, server_id, count, last)| UnreadChannel {
                 channel_id,
                 server_id,

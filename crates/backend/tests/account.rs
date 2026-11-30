@@ -87,3 +87,18 @@ async fn owner_and_last_admin_cannot_delete() {
     let (s, v) = t.call(Method::POST, "/auth/delete", Some(&admin), Some(json!({"password": "admin-password"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
+
+/// Чужая запись между чтением и записью внутри удаления аккаунта не мешает удалению (WAL: SQLITE_BUSY_SNAPSHOT).
+#[tokio::test]
+async fn delete_account_survives_concurrent_write() {
+    let mut d = setup_on_disk().await;
+    let owner = d.t.user("okabe").await;
+    let user = d.t.user("mayuri").await;
+    let srv = d.t.create_server(&owner.0, "Лаб").await;
+    d.t.add_member(srv.id, user.1, 0).await;
+    let (code, v) = d.call_with_conflicts(Method::POST, "/auth/delete", &user.0, json!({"password": "password123"})).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{v}");
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?").bind(user.1).fetch_one(&d.t.pool).await.unwrap();
+    assert_eq!(left, 0);
+    d.close().await;
+}

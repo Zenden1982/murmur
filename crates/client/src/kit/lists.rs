@@ -7,7 +7,7 @@ use crate::theme as t;
 
 /// Строка списка (канал, пункт меню): иконка, текст, справа — число/пометка. Высота 38, на всю ширину.
 pub fn row(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool) -> Response {
-    row_ex(ui, icon, text, active, trailing, enabled, 0)
+    row_ex(ui, icon, text, active, trailing, enabled, 0, None)
 }
 
 /// Бейдж-счётчик (непрочитанные, заявки): круг/пилюля акцентного цвета с обводкой цвета фона.
@@ -21,8 +21,33 @@ pub fn count_badge(painter: &egui::Painter, center: egui::Pos2, text: &str, ring
     painter.galley(center - g.size() / 2.0, g, p.on_accent);
 }
 
-/// Строка списка с непрочитанными: `unread > 0` — имя ярче и жирнее, справа — бейдж с числом.
-pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool, unread: u32) -> Response {
+/// Где начинается имя в строке списка.
+const NAME_X: f32 = 40.0;
+/// Размер замка и место, которое он забирает у имени (вместе с промежутками).
+const LOCK_ICON: f32 = 14.0;
+pub const LOCK_W: f32 = 22.0;
+
+/// Ширина имени в строке без замка и отступ справа под бейдж или подпись шириной `trailing`.
+fn row_tail(width: f32, trailing: Option<f32>, unread: bool) -> (f32, f32) {
+    let right = if unread { 40.0 } else { trailing.map_or(12.0, |w| w + 20.0) };
+    (width - NAME_X - right, right)
+}
+
+/// Центр замка от левого края строки: правее имени, левее бейджа или подписи.
+fn lock_x(width: f32, trailing: Option<f32>, unread: bool) -> f32 {
+    width - row_tail(width, trailing, unread).1 - LOCK_ICON / 2.0
+}
+
+/// Замок закрытого канала или категории с подсказкой (нажатия проходят к строке под ним).
+pub fn lock_mark(ui: &Ui, center: egui::Pos2, id: egui::Id, tip: &str, color: Color32) {
+    let rect = egui::Rect::from_center_size(center, vec2(LOCK_ICON + 4.0, 20.0));
+    ui.painter().text(center, Align2::CENTER_CENTER, egui_phosphor::fill::LOCK_SIMPLE, t::icon_fill(LOCK_ICON), color);
+    ui.interact(rect, id, Sense::hover()).on_hover_text(tip);
+}
+
+/// Строка списка с непрочитанными: `unread > 0` — имя ярче и жирнее, справа — бейдж с числом; `lock` — замок с подсказкой.
+#[allow(clippy::too_many_arguments)]
+pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool, unread: u32, lock: Option<&str>) -> Response {
     let unread = if active { 0 } else { unread };
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), if enabled { Sense::click() } else { Sense::hover() });
@@ -42,14 +67,21 @@ pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Optio
     let icon_c = if active { p.accent } else { fg };
     painter.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, icon_font, icon_c);
     let font = if active || unread > 0 { t::bold(15.0) } else { t::semibold(15.0) };
-    // справа — бейдж или подпись: имени остаётся место до них
-    let right_pad = if unread > 0 { 40.0 } else if trailing.is_some() { 48.0 } else { 12.0 };
-    crate::banner::paint_truncated(painter, pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, text, font, fg, rect.width() - 40.0 - right_pad);
+    // справа — замок, бейдж или подпись: имени остаётся место до них
+    let trailing = trailing.map(|tr| painter.layout_no_wrap(tr.to_string(), t::semibold(12.5), p.text_muted));
+    let trailing_w = trailing.as_ref().map(|g| g.size().x);
+    let (name_w, _) = row_tail(rect.width(), trailing_w, unread > 0);
+    let name_w = if lock.is_some() { name_w - LOCK_W } else { name_w };
+    crate::banner::paint_truncated(painter, pos2(rect.left() + NAME_X, rect.center().y), Align2::LEFT_CENTER, text, font, fg, name_w);
     if unread > 0 {
         let txt = crate::unread::badge_text(unread);
         count_badge(painter, pos2(rect.right() - 20.0, rect.center().y), &txt, bg);
     } else if let Some(tr) = trailing {
-        painter.text(pos2(rect.right() - 12.0, rect.center().y), Align2::RIGHT_CENTER, tr, t::semibold(12.5), p.text_muted);
+        painter.galley(pos2(rect.right() - 12.0 - tr.size().x, rect.center().y - tr.size().y / 2.0), tr, p.text_muted);
+    }
+    if let Some(tip) = lock {
+        let x = rect.left() + lock_x(rect.width(), trailing_w, unread > 0);
+        lock_mark(ui, pos2(x, rect.center().y), resp.id.with("lock"), tip, if enabled { p.text_muted } else { p.text_faint });
     }
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
@@ -93,4 +125,21 @@ pub fn server_icon(ui: &mut Ui, mark: &ServerMark, active: bool, tip: &str) -> R
         }
     }
     resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_does_not_overlap_name_count_or_badge() {
+        let w = 240.0;
+        for (trailing, unread) in [(None, false), (Some(8.0), false), (Some(36.0), false), (None, true)] {
+            let (plain, _) = row_tail(w, trailing, unread);
+            let (name, lock) = (plain - LOCK_W, lock_x(w, trailing, unread));
+            let taken = if unread { 36.0 } else { trailing.map_or(0.0, |t| 12.0 + t) };
+            assert!(NAME_X + name <= lock - LOCK_ICON / 2.0, "название не доходит до замка: {trailing:?} {unread}");
+            assert!(lock + LOCK_ICON / 2.0 <= w - taken, "замок левее числа и бейджа: {trailing:?} {unread}");
+        }
+    }
 }

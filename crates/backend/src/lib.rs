@@ -1,11 +1,13 @@
 //! Бэкенд Murmur: аккаунты (только по инвайтам), каналы, выдача LiveKit-токенов, чат.
 
+pub mod access;
 pub mod config;
 pub mod error;
 pub mod proxy_protocol;
 pub mod ratelimit;
 pub mod security;
 
+mod access_api;
 mod account;
 pub mod gifs;
 mod channels;
@@ -13,6 +15,7 @@ pub mod chat;
 mod db;
 pub mod dm;
 pub mod groupcalls;
+pub mod live_grants;
 pub mod events;
 mod friends;
 mod images;
@@ -57,6 +60,9 @@ pub const MEDIA_CHANGES: u32 = 10;
 /// Лимит просмотров приглашения без входа (отдельно от входа: страницу приглашения открывают часто).
 pub const PREVIEW_ATTEMPTS: u32 = 60;
 pub const MEDIA_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Очередь событий одна на все потоки: отставший больше чем на столько получает `resync`. С запасом на большой
+/// сервер: одно изменение доступа — это раскладка каждому участнику и состав каждого голосового канала.
+const EVENTS_QUEUE: usize = 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -94,6 +100,14 @@ pub struct Inner {
     pub calls: dm::Calls,
     /// Групповые звонки.
     pub group_calls: groupcalls::GroupCalls,
+    /// По серверам: раскладки и составы голоса отправляются по очереди (см. `access::changed`).
+    pub access_locks: access::Locks,
+    /// По серверам: пересчёты прав в голосе идут по очереди (отдельно, чтобы раскладки не ждали LiveKit).
+    pub voice_locks: access::Locks,
+    /// По каналам и ЛС: события чата собираются и отправляются по очереди (см. `chat::ChatTarget::publish`).
+    pub publish_locks: access::Locks,
+    /// Вложения, пришедшие «вживую» тем, у кого нет READ_HISTORY.
+    pub live_grants: live_grants::LiveGrants,
     /// true — сервис останавливается: потоки SSE закрываются (иначе graceful shutdown ждал бы их вечно).
     pub shutdown: watch::Sender<bool>,
 }
@@ -137,7 +151,7 @@ impl AppState {
                 preview_limiter: RateLimiter::new(PREVIEW_ATTEMPTS, AUTH_WINDOW),
                 uploads_dir,
                 releases_dir,
-                events: broadcast::channel(256).0,
+                events: broadcast::channel(EVENTS_QUEUE).0,
                 upstream: None,
                 klipy: None,
                 rooms: Arc::new(voice::NoRooms),
@@ -145,6 +159,10 @@ impl AppState {
                 online: friends::Online::default(),
                 calls: dm::Calls::default(),
                 group_calls: groupcalls::GroupCalls::default(),
+                access_locks: access::Locks::default(),
+                voice_locks: access::Locks::default(),
+                publish_locks: access::Locks::default(),
+                live_grants: live_grants::LiveGrants::default(),
                 shutdown: watch::channel(false).0,
             }),
         }

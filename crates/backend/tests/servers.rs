@@ -143,6 +143,42 @@ async fn transfer_changes_only_owner() {
     assert_eq!(t.call(Method::DELETE, &uri, Some(&heir), None).await.0, StatusCode::NO_CONTENT);
 }
 
+/// Наследник, вышедший посреди передачи, владельцем не становится — в каком бы месте запроса он ни вышел.
+#[tokio::test]
+async fn departed_heir_never_becomes_owner() {
+    let mut d = setup_on_disk().await;
+    let (owner, oid) = d.t.user("okabe").await;
+    let (_, hid) = d.t.user("kurisu").await;
+    let srv = d.t.create_server(&owner, "Лаб").await;
+    let uri = format!("/servers/{}/transfer", srv.id);
+    // как обычный выход: владелец выйти не может
+    let leave = "DELETE FROM server_members WHERE user_id = (SELECT id FROM users WHERE name = 'kurisu')
+                 AND user_id NOT IN (SELECT owner_id FROM servers)";
+    let mut refused = 0;
+    for skip in 0..500 {
+        sqlx::query("UPDATE servers SET owner_id = ?").bind(oid).execute(&d.t.pool).await.unwrap();
+        sqlx::query("DELETE FROM server_members WHERE user_id = ?").bind(hid).execute(&d.t.pool).await.unwrap();
+        d.t.add_member(srv.id, hid, 0).await;
+        let ((code, v), _, waits) = d.call_with_writes_after(skip, Method::POST, &uri, &owner, json!({"user_id": hid}), leave).await;
+        let now: (i64, i64) = sqlx::query_as("SELECT owner_id, (SELECT COUNT(*) FROM server_members WHERE user_id = ?) FROM servers")
+            .bind(hid)
+            .fetch_one(&d.t.pool)
+            .await
+            .unwrap();
+        if code == StatusCode::OK {
+            assert_eq!(now, (hid, 1), "без записи первые {skip} ожиданий: владелец — не участник");
+        } else {
+            assert_eq!((code, now), (StatusCode::NOT_FOUND, (oid, 0)), "без записи первые {skip} ожиданий: {v}");
+            refused += 1;
+        }
+        if waits <= skip {
+            assert!(refused > 0, "наследник ни разу не успел выйти");
+            return d.close().await;
+        }
+    }
+    panic!("запрос не заканчивается");
+}
+
 #[tokio::test]
 async fn new_server_has_everyone_admin_moderator() {
     let t = setup().await;
@@ -217,7 +253,7 @@ async fn delete_server_removes_files_and_voice() {
     let (s, _) = t.call(Method::DELETE, &format!("/servers/{}", srv.id), Some(&owner), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(!t.uploads.join(&key).exists());
-    assert_eq!(t.removed(), vec![(room, aid.to_string())]);
+    eventually("выкинут", || t.removed() == vec![(room.clone(), aid.to_string())]).await;
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE server_id = ?").bind(srv.id).fetch_one(&t.pool).await.unwrap();
     assert_eq!(n, 0);
 }
@@ -284,6 +320,47 @@ async fn existing_user_joins_by_code() {
     assert_eq!(invites_of(&t, &owner, srv.id).await[0].uses_left, 1);
     let (s, v) = t.call(Method::POST, "/invites/NOPE-NOPE-NOPE/join", Some(&guest), None).await;
     assert_eq!((s, err(&v)), (StatusCode::BAD_REQUEST, "invalid_invite".to_string()));
+}
+
+/// Бан, записанный посреди вступления, его останавливает — в каком бы месте запроса он ни случился.
+#[tokio::test]
+async fn ban_while_joining_blocks_it() {
+    let mut d = setup_on_disk().await;
+    let (owner, _) = d.t.user("okabe").await;
+    let (guest, _) = d.t.user("suzuha").await;
+    let srv = d.t.create_server(&owner, "Лаб").await;
+    let uri = format!("/invites/{}/join", new_invite(&d.t, &owner, srv.id, 1).await.code);
+    let ban = "INSERT OR IGNORE INTO server_bans (server_id, user_id, by_user, created_at)
+               SELECT s.id, u.id, s.owner_id, 0 FROM servers s JOIN users u ON u.name = 'suzuha'
+               WHERE NOT EXISTS (SELECT 1 FROM server_members m WHERE m.server_id = s.id AND m.user_id = u.id)";
+    let mut refused = 0;
+    for skip in 0..500 {
+        for reset in [
+            "DELETE FROM server_bans",
+            "DELETE FROM server_members WHERE user_id <> (SELECT owner_id FROM servers)",
+            "UPDATE invites SET uses_left = 1",
+        ] {
+            sqlx::query(reset).execute(&d.t.pool).await.unwrap();
+        }
+        let ((code, v), _, waits) = d.call_with_writes_after(skip, Method::POST, &uri, &guest, json!({}), ban).await;
+        let now: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM server_bans), (SELECT COUNT(*) FROM server_members) - 1, (SELECT uses_left FROM invites)",
+        )
+        .fetch_one(&d.t.pool)
+        .await
+        .unwrap();
+        if code == StatusCode::OK {
+            assert_eq!(now, (0, 1, 0), "без записи первые {skip} ожиданий: забаненный вступил");
+        } else {
+            assert_eq!((code, err(&v), now), (StatusCode::FORBIDDEN, "banned".to_string(), (1, 0, 1)), "без записи первые {skip} ожиданий");
+            refused += 1;
+        }
+        if waits <= skip {
+            assert!(refused > 0, "бан ни разу не успел");
+            return d.close().await;
+        }
+    }
+    panic!("запрос не заканчивается");
 }
 
 #[tokio::test]
@@ -411,21 +488,48 @@ async fn moderator_kicks_member_not_admin() {
     assert_eq!(t.call(Method::POST, &format!("/invites/{}/join", inv.code), Some(&u.0), None).await.0, StatusCode::OK);
 }
 
+/// Комната голосового канала, созданного вместе с сервером (из несуществующих каналов сверка выкидывает).
+async fn voice_room(t: &T, server: i64) -> String {
+    let ch: i64 = sqlx::query_scalar("SELECT id FROM channels WHERE server_id = ? AND kind = 'voice'").bind(server).fetch_one(&t.pool).await.unwrap();
+    format!("srv-{server}-ch-{ch}")
+}
+
 #[tokio::test]
 async fn kick_removes_from_voice() {
     let t = setup().await;
     let (srv, [o, _, _, u]) = crew(&t).await;
-    let room = format!("srv-{}-ch-99", srv.id);
+    let room = voice_room(&t, srv.id).await;
     t.set_voice(&room, &[u.1, o.1]).await;
     assert_eq!(t.call(Method::DELETE, &format!("/servers/{}/members/{}", srv.id, u.1), Some(&o.0), None).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(t.removed(), vec![(room, u.1.to_string())]);
+    eventually("выкинут", || t.removed() == vec![(room.clone(), u.1.to_string())]).await;
+}
+
+/// LiveKit недоступен — человек всё равно уходит с сервера (из комнаты его потом уберёт сверка).
+#[tokio::test]
+async fn leaving_does_not_need_livekit() {
+    let t = setup().await;
+    let (srv, [o, a, m, u]) = crew(&t).await;
+    let room = voice_room(&t, srv.id).await;
+    t.set_voice(&room, &[a.1, m.1, u.1]).await;
+    t.rooms.fail_remove.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    let members = format!("/servers/{}/members", srv.id);
+    assert_eq!(t.call(Method::DELETE, &format!("{members}/@me"), Some(&a.0), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(t.call(Method::DELETE, &format!("{members}/{}", m.1), Some(&o.0), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(t.call(Method::POST, &format!("/servers/{}/bans", srv.id), Some(&o.0), Some(json!({"user_id": u.1}))).await.0, StatusCode::NO_CONTENT);
+    for who in [&a, &m, &u] {
+        assert!(servers_of(&t, &who.0).await.is_empty());
+    }
+    t.rooms.fail_remove.store(0, std::sync::atomic::Ordering::SeqCst);
+    backend::voice::reconcile(&t.state).await.unwrap();
+    let removed = t.removed();
+    assert!([a.1, m.1, u.1].iter().all(|id| removed.contains(&(room.clone(), id.to_string()))), "{removed:?}");
 }
 
 #[tokio::test]
 async fn disconnect_only_from_voice() {
     let t = setup().await;
     let (srv, [_, a, m, u]) = crew(&t).await;
-    let room = format!("srv-{}-ch-7", srv.id);
+    let room = voice_room(&t, srv.id).await;
     t.set_voice(&room, &[u.1, a.1]).await;
     let dc = |uid: i64| format!("/servers/{}/members/{uid}/disconnect", srv.id);
     assert_eq!(t.call(Method::POST, &dc(a.1), Some(&m.0), None).await.0, StatusCode::FORBIDDEN);
@@ -438,13 +542,13 @@ async fn disconnect_only_from_voice() {
 async fn ban_removes_and_blocks_rejoin() {
     let t = setup().await;
     let (srv, [o, _, m, u]) = crew(&t).await;
-    let room = format!("srv-{}-ch-5", srv.id);
+    let room = voice_room(&t, srv.id).await;
     t.set_voice(&room, &[u.1]).await;
     let bans = format!("/servers/{}/bans", srv.id);
     let (s, _) = t.call(Method::POST, &bans, Some(&m.0), Some(json!({"user_id": u.1, "reason": "спам"}))).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(servers_of(&t, &u.0).await.is_empty());
-    assert_eq!(t.removed(), vec![(room, u.1.to_string())]);
+    eventually("выкинут", || t.removed() == vec![(room.clone(), u.1.to_string())]).await;
     let (s, v) = t.call(Method::GET, &bans, Some(&m.0), None).await;
     assert_eq!(s, StatusCode::OK);
     let list: Vec<proto::Ban> = serde_json::from_value(v).unwrap();

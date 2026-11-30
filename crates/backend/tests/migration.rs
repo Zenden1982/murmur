@@ -29,8 +29,9 @@ async fn migration_moves_existing_data() {
         sqlx::query_as("SELECT name, position, permissions FROM server_roles WHERE server_id = 1 ORDER BY position DESC")
             .fetch_all(&pool).await.unwrap();
     assert_eq!(roles.iter().map(|r| r.1).collect::<Vec<_>>(), vec![2, 1, 0]);
-    // 0010: модератору (и выше) — MANAGE_MESSAGES (128); 0011: @everyone получает 65024, «Владельца» больше нет
-    assert_eq!((roles[1].2, roles[2].2), (15 | 128, 1 | 65024));
+    // 0010: модератору (и выше) — MANAGE_MESSAGES (128); 0011: @everyone получает 65024, «Владельца» больше нет;
+    // 0012: @everyone получает ещё VIEW_CHANNEL | READ_HISTORY (196608)
+    assert_eq!((roles[1].2, roles[2].2), (15 | 128, 1 | 65024 | 196608));
     assert_eq!(roles[0].2 & 128, 128);
     let members: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT m.user_id, r.position FROM server_members m JOIN server_roles r ON r.id = m.role_id WHERE m.server_id = 1 ORDER BY m.user_id",
@@ -113,7 +114,7 @@ async fn migration_0011_keeps_effective_perms() {
     for ((uid, o), (uid2, n)) in old.iter().zip(&new) {
         assert_eq!(uid, uid2);
         assert_eq!(n & 255, o & 255, "управленческие права u{uid} не изменились");
-        if *uid == 1 { assert_eq!(*n, 65535); } else { assert_eq!(n & !255, 65024, "u{uid}: базовые права"); }
+        if *uid == 1 { assert_eq!(*n, 65535); } else { assert_eq!(n & !255, 65024 | 196608, "u{uid}: базовые права"); }
     }
 }
 
@@ -141,5 +142,109 @@ async fn migration_0011_everyone_renamed() {
     m.run(&pool).await.unwrap();
     let (name, perms): (String, i64) = sqlx::query_as("SELECT name, permissions FROM server_roles WHERE is_default = 1")
         .fetch_one(&pool).await.unwrap();
-    assert_eq!((name.as_str(), perms), ("@everyone", 1 | 65024));
+    assert_eq!((name.as_str(), perms), ("@everyone", 1 | 65024 | 196608));
+}
+
+/// Сервер на схеме 0011 с категорией, каналами внутри и вне неё, своей ролью и каналом ЛС.
+async fn server_0011(pool: &sqlx::SqlitePool) -> sqlx::migrate::Migrator {
+    let m = old_server(pool).await;
+    m.run_to(11, pool).await.unwrap();
+    sqlx::query("INSERT INTO server_roles (id, server_id, name, position, permissions, is_default) VALUES (50, 1, 'Свои', 1, 4099, 0)")
+        .execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_categories (id, server_id, name, position) VALUES (7, 1, 'Кат', 0)").execute(pool).await.unwrap();
+    for (id, name, cat) in [(21, "a", Some(7)), (22, "b", Some(7)), (23, "c", None)] {
+        sqlx::query("INSERT INTO channels (id, name, kind, created_at, server_id, category_id) VALUES (?, ?, 'text', 0, 1, ?)")
+            .bind(id).bind(name).bind(cat).execute(pool).await.unwrap();
+    }
+    // канал ЛС: server_id NULL
+    sqlx::query("INSERT INTO channels (id, name, kind, created_at) VALUES (30, 'dm', 'text', 0)").execute(pool).await.unwrap();
+    m
+}
+
+#[tokio::test]
+async fn migration_0012_keeps_everyone_access() {
+    let pool = pool().await;
+    let m = server_0011(&pool).await;
+    let before: Vec<(i64, i64)> = sqlx::query_as("SELECT id, permissions FROM server_roles ORDER BY id").fetch_all(&pool).await.unwrap();
+    m.run(&pool).await.unwrap();
+    let after: Vec<(i64, i64, i64)> =
+        sqlx::query_as("SELECT id, permissions, is_default FROM server_roles ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(before.len(), after.len());
+    for ((id, old), (id2, new, def)) in before.iter().zip(&after) {
+        assert_eq!(id, id2);
+        let want = if *def == 1 { old | 196608 } else { *old };
+        assert_eq!(*new, want, "роль {id}");
+    }
+    assert!(after.iter().any(|r| r.1 == 4099), "своя роль не изменилась");
+    for t in ["channel_overwrites", "category_overwrites"] {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {t}"))).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0, "{t}: строк прав нет");
+    }
+    let synced: Vec<(i64, i64)> = sqlx::query_as("SELECT id, perms_synced FROM channels ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(synced, vec![(21, 1), (22, 1), (23, 0), (30, 0)]);
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap();
+    assert!(fk.is_empty(), "{fk:?}");
+}
+
+#[tokio::test]
+async fn migration_0012_constraints() {
+    let pool = pool().await;
+    let m = server_0011(&pool).await;
+    m.run(&pool).await.unwrap();
+    let role = 50;
+    let ins = |t: &'static str, obj: i64, r: Option<i64>, u: Option<i64>, allow: i64, deny: i64| {
+        let pool = pool.clone();
+        async move {
+            let col = if t == "channel_overwrites" { "channel_id" } else { "category_id" };
+            sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {t} ({col}, role_id, user_id, allow, deny) VALUES (?, ?, ?, ?, ?)")))
+                .bind(obj).bind(r).bind(u).bind(allow).bind(deny).execute(&pool).await
+        }
+    };
+    for (t, obj) in [("channel_overwrites", 21), ("category_overwrites", 7)] {
+        assert!(ins(t, obj, Some(role), Some(2), 1, 0).await.is_err(), "{t}: обе цели");
+        assert!(ins(t, obj, None, None, 1, 0).await.is_err(), "{t}: нет цели");
+        assert!(ins(t, obj, Some(role), None, 3, 1).await.is_err(), "{t}: allow & deny != 0");
+        ins(t, obj, Some(role), None, 65536, 0).await.unwrap();
+        assert!(ins(t, obj, Some(role), None, 1, 0).await.is_err(), "{t}: повтор роли");
+        ins(t, obj, None, Some(2), 0, 65536).await.unwrap();
+        assert!(ins(t, obj, None, Some(2), 1, 0).await.is_err(), "{t}: повтор человека");
+    }
+    let count = |t: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {t}"))).fetch_one(&pool).await.unwrap() }
+    };
+    assert_eq!((count("channel_overwrites").await, count("category_overwrites").await), (2, 2));
+    // удаление роли убирает её строки
+    sqlx::query("DELETE FROM server_roles WHERE id = ?").bind(role).execute(&pool).await.unwrap();
+    assert_eq!((count("channel_overwrites").await, count("category_overwrites").await), (1, 1));
+    // удаление человека
+    sqlx::query("DELETE FROM users WHERE id = 2").execute(&pool).await.unwrap();
+    assert_eq!((count("channel_overwrites").await, count("category_overwrites").await), (0, 0));
+    // удаление канала и категории
+    ins("channel_overwrites", 22, None, Some(3), 1, 0).await.unwrap();
+    ins("category_overwrites", 7, None, Some(3), 1, 0).await.unwrap();
+    sqlx::query("DELETE FROM channels WHERE id = 22").execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM channel_categories WHERE id = 7").execute(&pool).await.unwrap();
+    assert_eq!((count("channel_overwrites").await, count("category_overwrites").await), (0, 0));
+}
+
+#[tokio::test]
+async fn old_migrator_refuses_new_db() {
+    let pool = pool().await;
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    // «прежний образ»: только миграции 1–11, байты копируются как есть, чтобы суммы совпали
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let dir = std::env::temp_dir().join(format!("murmur-old-migrations-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name[..4].parse::<u32>().is_ok_and(|n| n <= 11) {
+            std::fs::copy(entry.path(), dir.join(&name)).unwrap();
+        }
+    }
+    let old = sqlx::migrate::Migrator::new(dir.as_path()).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    let res = old.unwrap().run(&pool).await;
+    assert!(matches!(res, Err(sqlx::migrate::MigrateError::VersionMissing(12))), "{res:?}");
 }

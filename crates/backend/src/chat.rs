@@ -16,7 +16,7 @@ use proto::{Attachment, Author, Message, Reaction, SendMessageRequest, ServerEve
 use serde::Deserialize;
 
 use crate::{
-    AppState,
+    AppState, access,
     error::{AppError, AppResult},
     events::{Audience, publish},
     perm,
@@ -80,15 +80,51 @@ impl From<&AttachmentRow> for Attachment {
 
 /// Куда относится чат: текстовый канал сервера или ЛС.
 pub(crate) struct ChatTarget {
-    /// Кому рассылать новые сообщения.
-    pub audience: Audience,
+    /// ЛС: кому рассылать события. У канала сервера — None: получатели считаются при отправке.
+    pub audience: Option<Audience>,
     /// ЛС: (собеседник, кто открыл диалог).
     pub dm: Option<(i64, i64)>,
-    /// Участник сервера с итоговыми правами (Some — канал сервера, None — ЛС).
+    /// Участник сервера с правами **в этом канале** (Some — канал сервера, None — ЛС).
     pub member: Option<perm::MemberCtx>,
 }
 
-/// Текстовый канал сервера, где ты участник, или твой ЛС. Чужой — NotFound.
+impl ChatTarget {
+    /// Право в канале сервера; в ЛС права не действуют.
+    fn require(&self, p: u32) -> AppResult<()> {
+        self.member.as_ref().map_or(Ok(()), |m| m.require(p))
+    }
+
+    /// Отправить событие этого чата: в ЛС — двоим, в канале — тем, кто видит его сейчас. События одного чата идут по
+    /// очереди, а `event` читает базу уже в свою очередь: старые данные не придут после новых. None — отправлять
+    /// нечего (сообщение уже удалено). Не удалось прочитать — вместо события Resync. Вызывать вне транзакции.
+    async fn publish(
+        self,
+        state: &AppState,
+        channel_id: i64,
+        event: impl Future<Output = AppResult<Option<ServerEvent>>>,
+    ) -> AppResult<()> {
+        let lock = state.inner.publish_locks.of(channel_id);
+        let _turn = lock.lock().await;
+        let event = match event.await {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                tracing::error!(channel_id, error = ?e, "не удалось собрать событие чата");
+                if let Some(audience) = self.audience.or(self.member.map(|m| Audience::Server(m.server_id))) {
+                    publish(state, audience, ServerEvent::Resync);
+                }
+                return Err(e);
+            }
+        };
+        match self.audience {
+            Some(audience) => publish(state, audience, event),
+            None => access::publish_channel(state, channel_id, event).await,
+        }
+        Ok(())
+    }
+}
+
+/// Текстовый канал сервера, который ты видишь, или твой ЛС. Чужой или невидимый — NotFound.
 pub(crate) async fn chat_target(state: &AppState, id: i64, user_id: i64) -> AppResult<ChatTarget> {
     let db = &state.inner.db;
     let ch: crate::db::ChannelRow = sqlx::query_as(crate::db::CHANNEL_SELECT_BY_ID)
@@ -98,13 +134,13 @@ pub(crate) async fn chat_target(state: &AppState, id: i64, user_id: i64) -> AppR
         .ok_or(AppError::NotFound)?;
     if ch.server_id.is_none() {
         let (other, opened_by) = crate::dm::dm_member(db, id, user_id).await?.ok_or(AppError::NotFound)?;
-        return Ok(ChatTarget { audience: Audience::Users(vec![user_id, other]), dm: Some((other, opened_by)), member: None });
+        return Ok(ChatTarget { audience: Some(Audience::Users(vec![user_id, other])), dm: Some((other, opened_by)), member: None });
     }
     let (m, ch) = perm::channel_member(db, id, user_id).await?;
     if ch.kind != "text" {
         return Err(AppError::BadRequest("это не текстовый канал".into()));
     }
-    Ok(ChatTarget { audience: Audience::Server(m.server_id), dm: None, member: Some(m) })
+    Ok(ChatTarget { audience: None, dm: None, member: Some(m) })
 }
 
 /// Реакции на сообщения (одним запросом): message_id → реакции в порядке первой постановки.
@@ -183,7 +219,7 @@ pub struct HistoryQuery {
 }
 
 /// `GET /channels/{id}/messages?before=|after=&limit=` — страница истории, всегда по возрастанию id.
-/// Без параметров — последние `limit` сообщений.
+/// Без параметров — последние `limit` сообщений. Без READ_HISTORY — всегда пусто.
 pub async fn list_messages(
     State(state): State<AppState>,
     user: AuthUser,
@@ -191,7 +227,10 @@ pub async fn list_messages(
     q: Result<Query<HistoryQuery>, QueryRejection>,
 ) -> AppResult<Json<Vec<Message>>> {
     let Query(q) = q.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    chat_target(&state, id, user.id).await?;
+    let target = chat_target(&state, id, user.id).await?;
+    if target.require(proto::perm::READ_HISTORY).is_err() {
+        return Ok(Json(Vec::new()));
+    }
     let limit = q
         .limit
         .unwrap_or(limits::HISTORY_PAGE)
@@ -242,7 +281,7 @@ async fn load_message(state: &AppState, channel_id: i64, id: i64) -> AppResult<M
         .ok_or(AppError::NotFound)
 }
 
-/// `POST /channels/{id}/messages` — отправить. Событие `message_created` получают все (и сам автор).
+/// `POST /channels/{id}/messages` — отправить. Событие `message_created` получают все, кто видит канал (и сам автор).
 pub async fn send_message(
     State(state): State<AppState>,
     user: AuthUser,
@@ -260,9 +299,7 @@ pub async fn send_message(
         .chat_limiter
         .check(user.id)
         .map_err(|retry_after_secs| AppError::RateLimited { retry_after_secs })?;
-    if let Some(m) = &target.member {
-        m.require(proto::perm::SEND_MESSAGES)?;
-    }
+    target.require(proto::perm::SEND_MESSAGES)?;
     let content = req.content.trim().to_string();
     if content.chars().count() > limits::MESSAGE_MAX {
         return Err(AppError::Validation(format!(
@@ -290,9 +327,7 @@ pub async fn send_message(
     }
 
     // свои файлы и картинки — только с ATTACH_FILES (GIF из поиска и стикеры — без него); до вставки сообщения
-    if let Some(m) = &target.member
-        && !ids.is_empty()
-    {
+    if target.member.is_some() && !ids.is_empty() {
         let mut q = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM attachments WHERE source IS NULL AND uploader_id = ");
         q.push_bind(user.id).push(" AND id IN (");
         let mut sep = q.separated(", ");
@@ -302,7 +337,7 @@ pub async fn send_message(
         q.push(")");
         let own: i64 = q.build_query_scalar().fetch_one(&state.inner.db).await?;
         if own > 0 {
-            m.require(proto::perm::ATTACH_FILES)?;
+            target.require(proto::perm::ATTACH_FILES)?;
         }
     }
 
@@ -339,11 +374,21 @@ pub async fn send_message(
     crate::dm::mark_read(&state.inner.db, user.id, id, mid).await?;
 
     let msg = load_message(&state, id, mid).await?;
-    publish(&state, target.audience, ServerEvent::MessageCreated { message: msg.clone() });
+    // Пока ждали очереди, сообщение могли удалить или поставить реакцию: в событие идёт то, что есть сейчас.
+    let event = async {
+        match load_message(&state, id, mid).await {
+            Ok(message) => Ok(Some(ServerEvent::MessageCreated { message })),
+            Err(AppError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    // Сообщение уже записано: сбой рассылки (он в логе, участники получили Resync) запрос не проваливает.
+    let _ = target.publish(&state, id, event).await;
     Ok((StatusCode::CREATED, Json(msg)))
 }
 
-/// `PUT /messages/{id}/reactions/{name}` — поставить реакцию (повтор — без ошибки).
+/// `PUT /messages/{id}/reactions/{name}` — поставить реакцию (повтор — без ошибки). Нужно READ_HISTORY,
+/// для нового эмодзи — ещё ADD_REACTIONS.
 pub async fn put_reaction(
     State(state): State<AppState>,
     user: AuthUser,
@@ -371,13 +416,16 @@ async fn react(state: &AppState, user_id: i64, mid: i64, name: &str, on: bool) -
         .fetch_optional(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    // доступ к каналу (чужой — NotFound, как и для истории)
+    // доступ к каналу (чужой или невидимый — NotFound, как и для истории)
     let target = chat_target(state, channel_id, user_id).await?;
     if on
         && let Some((other, opened_by)) = target.dm
         && !crate::dm::can_write(&state.inner.db, user_id, other, Some(opened_by)).await?
     {
         return Err(crate::dm::not_allowed());
+    }
+    if on {
+        target.require(proto::perm::READ_HISTORY)?;
     }
     state.inner.chat_limiter.check(user_id).map_err(|retry_after_secs| AppError::RateLimited { retry_after_secs })?;
     let changed = if on {
@@ -389,10 +437,8 @@ async fn react(state: &AppState, user_id: i64, mid: i64, name: &str, on: bool) -
         .bind(mid)
         .fetch_one(db)
         .await?;
-        if has == 0
-            && let Some(m) = &target.member
-        {
-            m.require(proto::perm::ADD_REACTIONS)?;
+        if has == 0 {
+            target.require(proto::perm::ADD_REACTIONS)?;
         }
         if has == 0 && distinct >= proto::REACTIONS_PER_MESSAGE_MAX as i64 {
             return Err(AppError::Validation("слишком много разных реакций".into()));
@@ -415,8 +461,15 @@ async fn react(state: &AppState, user_id: i64, mid: i64, name: &str, on: bool) -
             .rows_affected()
     };
     if changed > 0 {
-        let reactions = load_reactions(db, &[mid]).await?.remove(&mid).unwrap_or_default();
-        publish(state, target.audience, ServerEvent::ReactionsChanged { channel_id, message_id: mid, reactions });
+        let event = async {
+            let reactions = load_reactions(db, &[mid]).await?.remove(&mid).unwrap_or_default();
+            let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE id = ? AND deleted_at IS NULL")
+                .bind(mid)
+                .fetch_optional(db)
+                .await?;
+            Ok(exists.map(|_| ServerEvent::ReactionsChanged { channel_id, message_id: mid, reactions }))
+        };
+        target.publish(state, channel_id, event).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -615,13 +668,20 @@ pub async fn get_attachment(
         // не отправлено — видит только загрузивший
         None if uploader != user.id => return Err(AppError::NotFound),
         None => {}
-        // отправлено — только участникам сервера, где канал сообщения (или двоим в ЛС)
+        // отправлено — тем, кто видит канал сообщения (или двоим в ЛС); без READ_HISTORY — только автору
+        // и тем, кому сообщение пришло вживую
         Some(mid) => {
             let channel_id: i64 = sqlx::query_scalar("SELECT channel_id FROM messages WHERE id = ?")
                 .bind(mid)
                 .fetch_one(&state.inner.db)
                 .await?;
-            chat_target(&state, channel_id, user.id).await?;
+            let target = chat_target(&state, channel_id, user.id).await?;
+            if uploader != user.id
+                && target.require(proto::perm::READ_HISTORY).is_err()
+                && !state.inner.live_grants.allows(user.id, mid, now())
+            {
+                return Err(AppError::NotFound);
+            }
         }
     }
     let bytes = match tokio::fs::read(storage_path(&state, &key)).await {
@@ -666,8 +726,8 @@ fn content_disposition(name: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}")
 }
 
-/// `DELETE /messages/{id}` — удалить сообщение: своё — всегда, чужое на сервере — с правом MANAGE_MESSAGES
-/// (в ЛС — только своё). Сообщение пропадает у всех (`message_deleted`), его файлы удаляются с диска.
+/// `DELETE /messages/{id}` — удалить сообщение: своё — пока видишь канал, чужое на сервере — с правом
+/// MANAGE_MESSAGES в канале (в ЛС — только своё). Сообщение пропадает у всех (`message_deleted`), его файлы удаляются с диска.
 pub async fn delete_message(State(state): State<AppState>, user: AuthUser, Path(mid): Path<i64>) -> AppResult<StatusCode> {
     let db = &state.inner.db;
     let (channel_id, author_id): (i64, i64) =
@@ -676,13 +736,10 @@ pub async fn delete_message(State(state): State<AppState>, user: AuthUser, Path(
             .fetch_optional(db)
             .await?
             .ok_or(AppError::NotFound)?;
-    // чужой канал — NotFound, как и для истории
+    // чужой или невидимый канал — NotFound, как и для истории
     let target = chat_target(&state, channel_id, user.id).await?;
     if author_id != user.id {
-        if target.dm.is_some() {
-            return Err(AppError::Forbidden);
-        }
-        perm::channel_member(db, channel_id, user.id).await?.0.require(proto::perm::MANAGE_MESSAGES)?;
+        target.member.as_ref().ok_or(AppError::Forbidden)?.require(proto::perm::MANAGE_MESSAGES)?;
     }
     let mut tx = db.begin().await?;
     let n = sqlx::query("UPDATE messages SET deleted_at = ?, content = '', sticker = NULL WHERE id = ? AND deleted_at IS NULL")
@@ -702,7 +759,12 @@ pub async fn delete_message(State(state): State<AppState>, user: AuthUser, Path(
     tx.commit().await?;
     remove_files(&state, &keys).await;
     tracing::info!(user_id = user.id, message_id = mid, by_author = author_id == user.id, "message deleted");
-    publish(&state, target.audience, ServerEvent::MessageDeleted { channel_id, message_id: mid });
+    let event = async {
+        // тоже в свою очередь: отправка самого сообщения, если она шла, уже закончилась и новых пар не добавит
+        state.inner.live_grants.drop_message(mid);
+        Ok(Some(ServerEvent::MessageDeleted { channel_id, message_id: mid }))
+    };
+    target.publish(&state, channel_id, event).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

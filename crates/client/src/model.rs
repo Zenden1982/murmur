@@ -1,10 +1,22 @@
 //! Чистая модель серверов (фаза 9.1): мои серверы, раскладка каналов, участники, кто в голосе, люди.
 //! Всё меняется только через `apply` (события `/events`) и `set_*` (ответы API) — тестируется без UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::Color32;
-use proto::{Category, Channel, ChannelLayout, Member, PublicUser, Role, Server, ServerEvent, VoiceRoster};
+use proto::{Category, Channel, ChannelLayout, Member, Message, PublicUser, Role, Server, ServerEvent, VoiceRoster, perm};
+
+/// Что изменилось в доступе к каналу после новой раскладки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessChange {
+    /// Канал пропал: закрыли, удалили или я ушёл с сервера.
+    Gone(i64),
+    /// Канал появился.
+    Gained(i64),
+    /// Канал виден, но читать историю больше нельзя.
+    HistoryLost(i64),
+    HistoryGained(i64),
+}
 
 #[derive(Default)]
 pub struct Model {
@@ -17,10 +29,40 @@ pub struct Model {
     /// Канал → кто в голосе.
     pub voice: HashMap<i64, Vec<i64>>,
     pub users: HashMap<i64, PublicUser>,
-    /// Счётчик удалений серверов (для отбраковки устаревших ответов загрузки).
+    /// Счётчик появлений и удалений серверов и событий раскладки (для отбраковки устаревших ответов загрузки).
     seq: u64,
     /// Сервер → номер удаления.
     removed: HashMap<i64, u64>,
+    /// Сервер → номер его последнего появления, события раскладки или удаления (в отличие от `removed`, не забывается при возвращении).
+    layout_seq: HashMap<i64, u64>,
+    /// Сколько раз раскладки менялись (любым путём).
+    layout_rev: u64,
+    /// Каналы, которые были видны, а потом пропали (пока не появятся снова) → сервер.
+    gone: HashMap<i64, i64>,
+    /// Изменения доступа, которые приложение ещё не забрало.
+    changes: Vec<AccessChange>,
+}
+
+/// Новое сообщение можно показать: его канал не пропал. Канал, которого ещё нет ни в одной раскладке (раскладки
+/// не загружены или это ЛС), принимается.
+pub fn accept_message(model: &Model, m: &Message) -> bool {
+    !model.is_gone(m.channel_id)
+}
+
+/// То же для любого события потока: позднее событие пропавшего канала отбрасывается целиком.
+pub fn accept_event(model: &Model, e: &ServerEvent) -> bool {
+    match e {
+        ServerEvent::MessageCreated { message } => accept_message(model, message),
+        ServerEvent::MessageDeleted { channel_id, .. }
+        | ServerEvent::ReactionsChanged { channel_id, .. }
+        | ServerEvent::Summon { channel_id, .. } => !model.is_gone(*channel_id),
+        _ => true,
+    }
+}
+
+/// Можно читать историю. Старый бэкенд (`my_perms` нет) этого права не знает — история открыта всем.
+fn reads_history(ch: &Channel) -> bool {
+    ch.my_perms.is_none_or(|p| perm::has(p, perm::READ_HISTORY))
 }
 
 impl Model {
@@ -33,6 +75,17 @@ impl Model {
         }
         self.members.retain(|id, _| self.servers.iter().any(|s| s.id == *id));
         self.fix_active();
+    }
+
+    /// Ответ `GET /servers` на запрос, начатый при `since` (`Model::seq`). Сервер, который появился или получил раскладку
+    /// событием позже, остаётся, даже если в ответе его нет. true — такой есть: ответ устарел, список надо перечитать.
+    pub fn set_loaded_servers(&mut self, since: u64, mut list: Vec<Server>) -> bool {
+        let newer = |s: &&Server| self.layout_seq.get(&s.id).is_some_and(|&n| n > since) && !list.iter().any(|l| l.id == s.id);
+        let newer: Vec<Server> = self.servers.iter().filter(newer).cloned().collect();
+        let stale = !newer.is_empty();
+        list.extend(newer);
+        self.set_servers(list);
+        stale
     }
 
     pub fn set_active(&mut self, id: i64) {
@@ -51,11 +104,72 @@ impl Model {
         self.members.insert(server, list);
     }
 
+    /// Новая раскладка сервера (событие, ответ загрузки, перетаскивание и его откат); изменения доступа — в `take_access_changes`.
     pub fn set_layout(&mut self, server: i64, layout: ChannelLayout) {
         if !self.has_server(server) {
             return;
         }
+        self.layout_rev += 1;
+        for c in &layout.channels {
+            self.gone.remove(&c.id);
+        }
+        // первая раскладка — не новый доступ
+        if let Some(old) = self.layouts.remove(&server) {
+            for c in old.channels.iter().filter(|o| !layout.channels.iter().any(|c| c.id == o.id)) {
+                self.lose_channel(server, c.id);
+            }
+            for c in &layout.channels {
+                let change = match old.channels.iter().find(|o| o.id == c.id).map(reads_history) {
+                    None => AccessChange::Gained(c.id),
+                    Some(true) if !reads_history(c) => AccessChange::HistoryLost(c.id),
+                    Some(false) if reads_history(c) => AccessChange::HistoryGained(c.id),
+                    Some(_) => continue,
+                };
+                self.changes.push(change);
+            }
+        }
         self.layouts.insert(server, layout);
+    }
+
+    /// Раскладка из ответа на запрос, начатый при `since` (`Model::seq`). false — не применена: за это время пришла
+    /// раскладка событием, она новее, и ответ мог бы вернуть закрытый канал.
+    pub fn set_loaded_layout(&mut self, since: u64, server: i64, layout: ChannelLayout) -> bool {
+        let fresh = self.layout_seq.get(&server).is_none_or(|&s| s <= since);
+        if fresh {
+            self.set_layout(server, layout);
+        }
+        fresh
+    }
+
+    /// Номер последнего изменения раскладок: по нему видно, что раскладка приходила, даже если значения в ней прежние.
+    pub fn layout_rev(&self) -> u64 {
+        self.layout_rev
+    }
+
+    fn lose_channel(&mut self, server: i64, id: i64) {
+        self.voice.remove(&id);
+        self.gone.insert(id, server);
+        self.changes.push(AccessChange::Gone(id));
+    }
+
+    /// Изменения доступа с прошлого вызова, по порядку.
+    pub fn take_access_changes(&mut self) -> Vec<AccessChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Канал был виден, а теперь его нет.
+    pub fn is_gone(&self, channel: i64) -> bool {
+        self.gone.contains_key(&channel)
+    }
+
+    /// Сервер пропавшего канала; None — канал на месте или его не видели.
+    pub fn gone_from(&self, channel: i64) -> Option<i64> {
+        self.gone.get(&channel).copied()
+    }
+
+    /// Каналы без «Читать историю»: в них видно только то, что пришло, пока Murmur запущен.
+    pub fn live_only(&self) -> HashSet<i64> {
+        self.layouts.values().flat_map(|l| &l.channels).filter(|c| !reads_history(c)).map(|c| c.id).collect()
     }
 
     /// Ответ `GET /servers/{id}/voice`: все голосовые каналы сервера сразу.
@@ -160,14 +274,14 @@ impl Model {
     /// Убрать всё, что знаем о сервере.
     fn forget(&mut self, server: i64) {
         for ch in self.channel_ids(server) {
-            self.voice.remove(&ch);
+            self.lose_channel(server, ch);
         }
         self.layouts.remove(&server);
         self.members.remove(&server);
     }
 
     fn put_roster(&mut self, r: VoiceRoster) {
-        if r.user_ids.is_empty() {
+        if r.user_ids.is_empty() || self.is_gone(r.channel_id) {
             self.voice.remove(&r.channel_id);
         } else {
             self.voice.insert(r.channel_id, r.user_ids);
@@ -180,13 +294,18 @@ impl Model {
                 self.removed.remove(&server.id);
                 match self.servers.iter_mut().find(|s| s.id == server.id) {
                     Some(s) => *s = server.clone(),
-                    None => self.servers.push(server.clone()),
+                    None => {
+                        self.seq += 1;
+                        self.layout_seq.insert(server.id, self.seq);
+                        self.servers.push(server.clone());
+                    }
                 }
                 self.fix_active();
             }
             ServerEvent::ServerRemoved { server_id } => {
                 self.seq += 1;
                 self.removed.insert(*server_id, self.seq);
+                self.layout_seq.insert(*server_id, self.seq);
                 self.servers.retain(|s| s.id != *server_id);
                 self.forget(*server_id);
                 self.fix_active();
@@ -211,7 +330,12 @@ impl Model {
                     list.retain(|m| m.user.id != *user_id);
                 }
             }
-            ServerEvent::LayoutChanged { server_id, layout } => self.set_layout(*server_id, layout.clone()),
+            ServerEvent::LayoutChanged { server_id, layout } => {
+                // и для сервера, которого ещё нет в модели: его загрузка могла начаться до этого события
+                self.seq += 1;
+                self.layout_seq.insert(*server_id, self.seq);
+                self.set_layout(*server_id, layout.clone());
+            }
             ServerEvent::Voice { roster, .. } => self.put_roster(roster.clone()),
             ServerEvent::UserUpdated { user } => {
                 self.users.insert(user.id, user.clone());
@@ -282,6 +406,36 @@ impl Model {
 
     pub fn has_perm(&self, server: i64, p: u32) -> bool {
         proto::perm::has(self.my_perms(server), p)
+    }
+
+    /// Мои права в канале. Ответу нового бэкенда верим как есть (даже 0 и даже у владельца); у старого —
+    /// права сервера, а история открыта всем.
+    pub fn channel_perms(&self, ch: &Channel) -> u32 {
+        ch.my_perms.unwrap_or_else(|| self.my_perms(ch.server_id) | perm::READ_HISTORY)
+    }
+
+    /// Мои права в категории; у старого бэкенда — права сервера.
+    pub fn category_perms(&self, server: i64, c: &Category) -> u32 {
+        c.my_perms.unwrap_or_else(|| self.my_perms(server))
+    }
+
+    pub fn can_in(&self, ch: &Channel, bit: u32) -> bool {
+        perm::has(self.channel_perms(ch), bit)
+    }
+
+    /// Бэкенд умеет права каналов (окно «Доступ»).
+    pub fn supports_access(&self, ch: &Channel) -> bool {
+        ch.my_perms.is_some()
+    }
+
+    /// Канал, как он сейчас в раскладке (права могли смениться с тех пор, как сняли копию); нет его там — сама копия.
+    pub fn current<'a>(&'a self, ch: &'a Channel) -> &'a Channel {
+        self.layouts.get(&ch.server_id).and_then(|l| l.channels.iter().find(|c| c.id == ch.id)).unwrap_or(ch)
+    }
+
+    /// Можно войти в голосовой канал; звонки в ЛС и группах от ролей не зависят.
+    pub fn can_connect(&self, ch: &Channel) -> bool {
+        crate::dms::is_dm(ch) || self.can_in(self.current(ch), perm::CONNECT)
     }
 
     pub fn is_owner(&self, server: i64) -> bool {
@@ -390,7 +544,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proto::{ChannelKind, perm};
+    use proto::ChannelKind;
 
     fn roles() -> Vec<Role> {
         vec![
@@ -414,7 +568,7 @@ mod tests {
     }
 
     fn ch(id: i64, cat: Option<i64>, pos: i32) -> Channel {
-        Channel { id, name: format!("c{id}"), kind: ChannelKind::Voice, server_id: 1, category_id: cat, position: pos, user_limit: None }
+        Channel { id, name: format!("c{id}"), kind: ChannelKind::Voice, server_id: 1, category_id: cat, position: pos, user_limit: None, my_perms: None, private: false, synced: false }
     }
 
     #[test]
@@ -435,8 +589,8 @@ mod tests {
         m.set_servers(vec![server(1, 13)]);
         let layout = ChannelLayout {
             categories: vec![
-                Category { id: 7, name: "Б".into(), position: 1 },
-                Category { id: 6, name: "А".into(), position: 0 },
+                Category { id: 7, name: "Б".into(), position: 1, my_perms: None, private: false },
+                Category { id: 6, name: "А".into(), position: 0, my_perms: None, private: false },
             ],
             channels: vec![ch(3, Some(7), 0), ch(2, None, 1), ch(1, None, 0), ch(5, Some(6), 1), ch(4, Some(6), 0)],
         };
@@ -648,5 +802,148 @@ mod tests {
         m.apply(&ServerEvent::MemberUpserted { server_id: 1, member: Member { user: user(5, "me"), role_id: 12, role_ids: vec![12, 13], ..Default::default() } });
         assert_eq!(m.servers[0].my_role_id, 12);
         assert_eq!(m.servers[0].my_role_ids, vec![12, 13]);
+    }
+
+    /// Канал с правами от нового бэкенда (`None` — старый).
+    fn chp(id: i64, my_perms: Option<u32>) -> Channel {
+        Channel { my_perms, ..ch(id, None, 0) }
+    }
+
+    fn layout(channels: Vec<Channel>) -> ChannelLayout {
+        ChannelLayout { categories: vec![], channels }
+    }
+
+    fn msg(id: i64, channel_id: i64) -> proto::Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": channel_id, "author": { "id": 2, "name": "a" }, "content": "x", "created_at": 0
+        }))
+        .unwrap()
+    }
+
+    const SEE: u32 = perm::VIEW_CHANNEL;
+    const READ: u32 = perm::VIEW_CHANNEL | perm::READ_HISTORY;
+
+    #[test]
+    fn channel_perms_fallback() {
+        // владелец: у старого бэкенда — все права сервера, новому верим даже в 0
+        let m = me_with(vec![], true);
+        assert_eq!(m.channel_perms(&chp(5, None)), perm::ALL);
+        assert_eq!(m.channel_perms(&chp(5, Some(0))), 0, "владелец и ADMINISTRATOR не перекрывают ответ бэкенда");
+        assert!(!m.can_in(&chp(5, Some(0)), perm::SEND_MESSAGES));
+        assert!(m.can_in(&chp(5, Some(perm::CONNECT)), perm::CONNECT));
+        let cat = |my_perms| Category { id: 7, name: "k".into(), position: 0, my_perms, private: false };
+        assert_eq!(m.category_perms(1, &cat(None)), perm::ALL);
+        assert_eq!(m.category_perms(1, &cat(Some(0))), 0);
+        assert!(m.supports_access(&chp(5, Some(0))));
+        assert!(!m.supports_access(&chp(5, None)));
+    }
+
+    #[test]
+    fn old_backend_allows_history() {
+        let mut m = me_with(vec![13], false);
+        assert!(!m.has_perm(1, perm::READ_HISTORY), "старый бэкенд этого бита не знает");
+        assert!(m.can_in(&chp(5, None), perm::READ_HISTORY));
+        assert!(!m.can_in(&chp(5, None), perm::SEND_MESSAGES), "остальное — по правам сервера");
+        assert!(!m.can_in(&chp(5, Some(SEE)), perm::READ_HISTORY));
+        m.set_layout(1, layout(vec![chp(1, None), chp(2, Some(SEE)), chp(3, Some(READ))]));
+        assert_eq!(m.live_only(), HashSet::from([2]));
+    }
+
+    #[test]
+    fn layout_diff_reports_access_changes() {
+        use AccessChange::*;
+        let mut m = me_with(vec![13], false);
+        m.set_layout(1, layout(vec![chp(1, Some(READ)), chp(2, Some(READ)), chp(3, Some(SEE)), chp(4, None)]));
+        assert!(m.take_access_changes().is_empty(), "первая раскладка — не новый доступ");
+        m.apply(&ServerEvent::Voice { server_id: 1, roster: VoiceRoster { channel_id: 1, user_ids: vec![2] } });
+        m.apply(&ServerEvent::LayoutChanged { server_id: 1, layout: layout(vec![chp(2, Some(SEE)), chp(3, Some(READ)), chp(4, Some(READ)), chp(5, Some(READ))]) });
+        assert_eq!(m.take_access_changes(), vec![Gone(1), HistoryLost(2), HistoryGained(3), Gained(5)]);
+        assert!(m.take_access_changes().is_empty(), "изменения забираются один раз");
+        assert!(m.in_voice(1).is_empty(), "состав голоса пропавшего канала забыт");
+        m.apply(&ServerEvent::Voice { server_id: 1, roster: VoiceRoster { channel_id: 1, user_ids: vec![2] } });
+        m.set_voice(1, vec![VoiceRoster { channel_id: 1, user_ids: vec![2] }]);
+        assert!(m.in_voice(1).is_empty(), "поздний состав голоса не возвращается");
+        // уход с сервера — пропали все его каналы
+        m.apply(&ServerEvent::ServerRemoved { server_id: 1 });
+        assert_eq!(m.take_access_changes(), vec![Gone(2), Gone(3), Gone(4), Gone(5)]);
+        // то же, если сервера нет в ответе GET /servers
+        m.set_servers(vec![server(2, 13)]);
+        m.set_layout(2, layout(vec![chp(8, None)]));
+        m.set_servers(vec![]);
+        assert_eq!(m.take_access_changes(), vec![Gone(8)]);
+    }
+
+    #[test]
+    fn regained_channel_is_not_gone() {
+        let mut m = me_with(vec![13], false);
+        assert!(!m.is_gone(1), "канала ещё не видели");
+        m.set_layout(1, layout(vec![chp(1, Some(READ))]));
+        m.set_layout(1, layout(vec![]));
+        m.set_layout(1, layout(vec![]));
+        assert!(m.is_gone(1));
+        m.set_layout(1, layout(vec![chp(1, Some(READ))]));
+        assert!(!m.is_gone(1));
+        // вернулся на сервер — канал снова на месте
+        m.apply(&ServerEvent::ServerRemoved { server_id: 1 });
+        assert!(m.is_gone(1));
+        m.apply(&ServerEvent::ServerUpserted { server: server(1, 13) });
+        assert!(m.is_gone(1), "раскладки ещё нет");
+        m.set_layout(1, layout(vec![chp(1, Some(READ))]));
+        assert!(!m.is_gone(1));
+    }
+
+    #[test]
+    fn late_message_of_gone_channel_is_dropped() {
+        let mut m = me_with(vec![13], false);
+        assert!(accept_message(&m, &msg(1, 5)), "раскладки ещё нет — сообщение принимается");
+        m.set_layout(1, layout(vec![chp(5, Some(READ)), chp(6, Some(READ))]));
+        assert!(accept_message(&m, &msg(1, 5)));
+        m.set_layout(1, layout(vec![chp(6, Some(READ))]));
+        assert!(!accept_message(&m, &msg(2, 5)));
+        assert!(accept_message(&m, &msg(3, 6)));
+        assert!(accept_message(&m, &msg(4, 900)), "ЛС — не канал сервера");
+        let gone = [
+            ServerEvent::MessageCreated { message: msg(2, 5) },
+            ServerEvent::MessageDeleted { channel_id: 5, message_id: 1 },
+            ServerEvent::ReactionsChanged { channel_id: 5, message_id: 1, reactions: vec![] },
+            ServerEvent::Summon { from: user(2, "a"), channel_id: 5, server_id: 1 },
+        ];
+        assert!(gone.iter().all(|e| !accept_event(&m, e)));
+        assert!(accept_event(&m, &ServerEvent::MessageDeleted { channel_id: 6, message_id: 1 }));
+        m.set_layout(1, layout(vec![chp(5, Some(READ))]));
+        assert!(accept_message(&m, &msg(5, 5)), "доступ вернули");
+    }
+
+    #[test]
+    fn loaded_layout_older_than_event_is_rejected() {
+        let mut m = me_with(vec![13], false);
+        m.set_layout(1, layout(vec![chp(1, Some(READ)), chp(2, Some(READ))]));
+        let since = m.seq();
+        m.apply(&ServerEvent::LayoutChanged { server_id: 1, layout: layout(vec![chp(2, Some(READ))]) });
+        assert!(!m.set_loaded_layout(since, 1, layout(vec![chp(1, Some(READ)), chp(2, Some(READ))])));
+        assert!(m.is_gone(1), "старый ответ не вернул закрытый канал");
+        assert!(m.set_loaded_layout(m.seq(), 1, layout(vec![chp(1, Some(READ))])), "запрос после события — честный ответ");
+        // ушёл и вернулся, пока шёл запрос
+        let since = m.seq();
+        m.apply(&ServerEvent::ServerRemoved { server_id: 1 });
+        m.apply(&ServerEvent::ServerUpserted { server: server(1, 13) });
+        assert!(!m.set_loaded_layout(since, 1, layout(vec![chp(1, Some(READ))])));
+        // событие пришло раньше, чем сам сервер (первая загрузка)
+        let since = m.seq();
+        m.apply(&ServerEvent::LayoutChanged { server_id: 3, layout: layout(vec![]) });
+        m.set_servers(vec![server(3, 13)]);
+        assert!(!m.set_loaded_layout(since, 3, layout(vec![chp(9, Some(READ))])));
+        assert!(m.needs_load(3));
+    }
+
+    #[test]
+    fn current_channel_comes_from_layout() {
+        let mut m = me_with(vec![13], false);
+        let joined = chp(5, Some(perm::CONNECT));
+        assert_eq!(m.current(&joined).my_perms, Some(perm::CONNECT), "раскладки нет — как было при входе");
+        m.set_layout(1, layout(vec![chp(5, Some(0))]));
+        assert_eq!(m.current(&joined).my_perms, Some(0));
+        assert!(!m.can_connect(&joined));
+        assert!(m.can_connect(&crate::dms::group_channel(3)), "звонки от ролей не зависят");
     }
 }
