@@ -39,6 +39,13 @@ enum Cmd {
         #[arg(long, env = "DATABASE_URL", default_value = "sqlite://data/app.db")]
         database_url: String,
     },
+    /// Сбросить забытый пароль: выводит временный пароль и завершает все сеансы человека.
+    ResetPassword {
+        /// Ник для входа. Если он начинается с дефиса — после `--`.
+        name: String,
+        #[arg(long, env = "DATABASE_URL", default_value = "sqlite://data/app.db")]
+        database_url: String,
+    },
     /// Выпустить инвайт-код от имени администратора (первый админ, если --by не задан).
     CreateInvite {
         #[arg(long, default_value_t = 1)]
@@ -89,6 +96,14 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) => eprintln!("ошибка: {e:#}"),
             }
             std::process::exit(admin_exit_code(&r));
+        }
+        Some(Cmd::ResetPassword { name, database_url }) => {
+            let pool = backend::connect_existing(&database_url).await.context("база не найдена или недоступна")?;
+            let r = backend::reset_password(&pool, &name).await?;
+            // только в stdout и один раз: в журнал пароль не пишем
+            println!("Временный пароль для «{}»: {}", r.name, r.password);
+            println!("Все сеансы завершены. После входа смените пароль в настройках.");
+            Ok(())
         }
         Some(Cmd::CreateInvite {
             uses,

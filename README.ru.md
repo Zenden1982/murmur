@@ -87,6 +87,7 @@ curl -fsSL https://raw.githubusercontent.com/Zenden1982/murmur/main/deploy/insta
 | Команда | Что делает |
 |---|---|
 | `murmur invite [--uses N] [--hours H]` | новый инвайт (по умолчанию 10 человек, 7 дней) |
+| `murmur reset-password <ник>` | забытый пароль: выводит временный и завершает все сеансы; ник с пробелом — в кавычках |
 | `murmur update` | обновить до последней версии; перед этим делается копия базы, настройки и ключи сохраняются |
 | `murmur update --domain chat.example.com` | перейти на свой домен; прежний адрес `…sslip.io` продолжит работать |
 | `murmur backup` | копия базы данных |

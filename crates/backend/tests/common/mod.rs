@@ -70,11 +70,26 @@ async fn memory_db() -> sqlx::SqlitePool {
     pool
 }
 
+/// Сервер, где потоки событий перепроверяют сеанс с этим периодом.
+pub async fn setup_with_recheck(period: Duration) -> T {
+    setup_full(memory_db().await, 1000, None, None, period)
+}
+
 fn setup_on(
     pool: sqlx::SqlitePool,
     limit: u32,
     upstream: Option<backend::releases::Upstream>,
     klipy: Option<backend::gifs::Klipy>,
+) -> T {
+    setup_full(pool, limit, upstream, klipy, backend::events::SESSION_RECHECK)
+}
+
+fn setup_full(
+    pool: sqlx::SqlitePool,
+    limit: u32,
+    upstream: Option<backend::releases::Upstream>,
+    klipy: Option<backend::gifs::Klipy>,
+    recheck: Duration,
 ) -> T {
     let lk = LiveKitConfig {
         public_url: LK_URL.into(),
@@ -96,7 +111,7 @@ fn setup_on(
         uploads.join("releases"),
     );
     let rooms = Arc::new(MockRooms::default());
-    let mut state = state.with_rooms(rooms.clone());
+    let mut state = state.with_rooms(rooms.clone()).with_session_recheck(recheck);
     if let Some(up) = upstream {
         state = state.with_upstream(up);
     }

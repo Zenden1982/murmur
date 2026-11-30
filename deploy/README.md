@@ -32,6 +32,7 @@ Let's Encrypt (можно пропустить), ник и пароль адми
 | `murmur update` | обновить до последней версии (копия базы перед обновлением; настройки и ключи сохраняются) |
 | `murmur update --domain chat.example.com` | перейти на свой домен — прежний адрес `…sslip.io` продолжит работать |
 | `murmur invite [--uses N] [--hours H]` | новый инвайт (по умолчанию 10 человек, 7 дней) |
+| `murmur reset-password <ник>` | забытый пароль: выводит временный и завершает все сеансы; ник с пробелом — в кавычках |
 | `murmur backup` | копия базы и картинок (архив, последние 7; копия ещё и в `/opt/murmur/backups`) |
 | `murmur restore ФАЙЛ.tar.gz` | восстановить базу и картинки из такого архива |
 | `murmur logs`, `murmur status` | журналы; состояние и проверка обновлений |
@@ -106,6 +107,7 @@ WebSocket не нужен, буферизацию nginx бэкенд отклю�
 ```sh
 cd deploy
 docker compose run --rm -it backend create-admin --name <ник>     # пароль спросит (или ADMIN_PASSWORD=…)
+docker compose exec -T backend backend reset-password -- "<ник>"   # забытый пароль: выводит временный, завершает все сеансы
 docker compose run --rm backend create-invite --uses 1 --hours 168 # инвайт-код для друга
 ```
 Остальное (каналы, инвайты, отзыв) — через API от имени админа (позже — из клиента).

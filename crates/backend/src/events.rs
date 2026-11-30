@@ -74,6 +74,8 @@ struct Feed {
     /// Хеш токена сессии потока: после выхода/истечения поток закрывается (см. SESSION_RECHECK).
     token_hash: String,
     servers: HashSet<i64>,
+    /// Когда перепроверить сеанс.
+    next_check: tokio::time::Instant,
     /// Пока поток жив — человек «в сети» для друзей.
     _online: crate::friends::OnlineGuard,
 }
@@ -81,7 +83,7 @@ struct Feed {
 /// Не больше стольких потоков событий на человека.
 const MAX_STREAMS: usize = 8;
 /// Как часто открытый поток перепроверяет, что сессия не завершена.
-const SESSION_RECHECK: Duration = Duration::from_secs(60);
+pub const SESSION_RECHECK: Duration = Duration::from_secs(60);
 
 async fn session_alive(state: &AppState, token_hash: &str) -> bool {
     let r: Result<Option<i64>, _> = sqlx::query_scalar("SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ?")
@@ -104,20 +106,21 @@ pub async fn events(State(state): State<AppState>, user: AuthUser) -> Response {
     let servers = my_servers(&state, user.id).await;
     tracing::debug!(user_id = user.id, "events stream opened");
     let online = crate::friends::OnlineGuard::new(&state, user.id);
-    let feed = Feed { rx, state, me: user.id, token_hash: user.token_hash.clone(), servers, _online: online };
+    let next_check = tokio::time::Instant::now() + state.inner.session_recheck;
+    let feed = Feed { rx, state, me: user.id, token_hash: user.token_hash.clone(), servers, next_check, _online: online };
     let live = futures_util::stream::unfold(feed, |mut f| async move {
         loop {
-            let got = match tokio::time::timeout(SESSION_RECHECK, f.rx.recv()).await {
-                Ok(r) => r,
-                Err(_) => {
-                    // тихо: проверяем, что сессия ещё действует
-                    if !session_alive(&f.state, &f.token_hash).await {
-                        tracing::debug!(user_id = f.me, "events stream closed: session ended");
-                        return None;
-                    }
-                    continue;
+            let got = tokio::time::timeout_at(f.next_check, f.rx.recv()).await;
+            // Срок смотрим и когда событие пришло: готовое событие timeout_at отдаёт раньше, чем проверяет время,
+            // и просроченное событие ушло бы уже завершённому сеансу.
+            if tokio::time::Instant::now() >= f.next_check {
+                if !session_alive(&f.state, &f.token_hash).await {
+                    tracing::debug!(user_id = f.me, "events stream closed: session ended");
+                    return None;
                 }
-            };
+                f.next_check = tokio::time::Instant::now() + f.state.inner.session_recheck;
+            }
+            let Ok(got) = got else { continue };
             match got {
                 Ok(s) => {
                     if deliver(f.me, &mut f.servers, &s) {

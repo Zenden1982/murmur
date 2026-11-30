@@ -71,10 +71,18 @@ b="${3:-}"
 printf '\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00%s %s HTTP/1.0\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' "$1" "$2" "${#b}" "$b" >&3
 timeout 5 cat <&3
 EOF
-login() { in_c "bash /root/req.sh POST /auth/login '{\"name\":\"tester\",\"password\":\"tester-password-1\"}'" | head -n 1; }
+PW=tester-password-1
+login() { in_c "bash /root/req.sh POST /auth/login '{\"name\":\"tester\",\"password\":\"$PW\"}'" | head -n 1; }
 if login | grep -q ' 200'; then ok "вход админа"; else bad "вход админа: $(login)"; fi
 INV2=$(in_c 'murmur invite' 2>&1 || true)
 if printf '%s' "$INV2" | grep -qE 'Инвайт .*: [A-Z0-9-]{8,}'; then ok "murmur invite"; else bad "murmur invite: $INV2"; fi
+# вывод не печатаем: в нём временный пароль
+RESET=$(in_c 'murmur reset-password tester' 2>&1 || true)
+NEWPW=$(printf '%s\n' "$RESET" | sed -n 's/^Временный пароль для «tester»: \([A-Z0-9-]*\)$/\1/p')
+if [ ${#NEWPW} -eq 14 ]; then ok "murmur reset-password"; else bad "murmur reset-password: нет временного пароля"; fi
+if login | grep -q ' 401'; then ok "старый пароль не подходит"; else bad "вход старым паролем: $(login)"; fi
+PW="$NEWPW"
+if login | grep -q ' 200'; then ok "вход временным паролем"; else bad "вход временным паролем: $(login)"; fi
 
 echo "== повторный запуск (обновление)"
 KEYS1=$(in_c 'grep -E "^LIVEKIT_API_(KEY|SECRET)=" /opt/murmur/.env | sha256sum')
@@ -83,7 +91,7 @@ KEYS2=$(in_c 'grep -E "^LIVEKIT_API_(KEY|SECRET)=" /opt/murmur/.env | sha256sum'
 if [ "$KEYS1" = "$KEYS2" ]; then ok "ключи не изменились"; else bad "ключи изменились"; fi
 if in_c 'cd /opt/murmur && docker compose exec -T backend sh -c "ls /data/backup"' | grep -q 'app-pre-0.0.0-test'; then ok "копия базы перед обновлением"; else bad "нет копии базы"; fi
 if grep -q 'Инвайт для друзей' "$TMP/install2.log"; then bad "админ/инвайт создан повторно"; else ok "админ повторно не создавался"; fi
-if login | grep -q ' 200'; then ok "вход прежним паролем"; else bad "вход после обновления"; fi
+if login | grep -q ' 200'; then ok "вход тем же паролем"; else bad "вход после обновления"; fi
 running=$(in_c 'cd /opt/murmur && docker compose ps --status running --services | wc -l')
 if [ "$running" = 3 ]; then ok "после обновления всё running"; else bad "running: $running"; fi
 

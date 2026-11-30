@@ -5,7 +5,7 @@
 #
 # Повторный запуск (или «murmur update») — обновление: настройки, ключи и база сохраняются.
 # Без вопросов: ... | sudo sh -s -- --yes --admin <ник> --admin-password-file <файл> [--domain <домен>] [--email <почта>]
-# Команда после установки: murmur update | invite | backup | restore | logs | status
+# Команда после установки: murmur update | invite | reset-password | backup | restore | logs | status
 #
 # Что делает: ставит Docker (если нет), спрашивает домен (Enter — бесплатные имена по IP через sslip.io),
 # создаёт ключи, открывает порты в ufw, поднимает LiveKit + Caddy + бэкенд из готовых образов (ghcr.io),
@@ -196,7 +196,7 @@ livekit_tag() { grep -o 'livekit/livekit-server:v[0-9.]*' "$MURMUR_DIR/docker-co
 install_command() {
   cat > /usr/local/bin/murmur <<EOF
 #!/bin/sh
-# Команда сервера Murmur: murmur update | invite | backup | restore | logs | status
+# Команда сервера Murmur: murmur update | invite | reset-password | backup | restore | logs | status
 MURMUR_DIR="$MURMUR_DIR" exec sh "$MURMUR_DIR/install.sh" "\$@"
 EOF
   chmod 755 /usr/local/bin/murmur
@@ -208,6 +208,7 @@ usage() {
 Murmur — свой сервер.
   murmur update [--version X.Y.Z] [--domain ДОМЕН]   обновить (или сменить домен; старый адрес продолжит работать)
   murmur invite [--uses N] [--hours H]               новый инвайт для друзей (по умолчанию 10 раз, 7 дней)
+  murmur reset-password НИК                          забытый пароль: временный пароль, все сеансы завершаются
   murmur backup                                      копия базы и картинок (архив, хранится последних 7)
   murmur restore ФАЙЛ.tar.gz                         восстановить из такого архива
   murmur logs                                        журналы (Ctrl+C — выход)
@@ -473,6 +474,16 @@ cmd_invite() {
   say "Адрес сервера: https://$(env_get "$MURMUR_DIR/.env" API_DOMAIN)"
 }
 
+cmd_reset_password() {
+  # Ровно один ник: иначе «murmur reset-password Иван Петров» сбросил бы пароль Ивану.
+  if [ $# -ne 1 ] || [ -z "$1" ]; then
+    die "укажите один ник для входа: murmur reset-password НИК
+Ник с пробелом возьмите в кавычки: murmur reset-password \"Иван Петров\""
+  fi
+  # «--» — ник может начинаться с дефиса
+  dc exec -T backend backend reset-password -- "$1" || die "команда сброса не выполнена (причина — выше)"
+}
+
 # Сколько архивов murmur backup хранить (и в томе, и на хосте).
 BACKUP_KEEP=7
 
@@ -553,6 +564,7 @@ main() {
     case "$1" in
       update|install) shift; cmd_install "$@"; return ;;
       invite) shift; cmd_invite "$@"; return ;;
+      reset-password) shift; cmd_reset_password "$@"; return ;;
       backup) shift; cmd_backup; return ;;
       restore) shift; cmd_restore "$@"; return ;;
       logs) shift; dc logs -f --tail 100 "$@"; return ;;

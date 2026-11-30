@@ -36,7 +36,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::sync::{broadcast, watch};
 
-pub use db::{admin_exists, backup, connect, connect_existing, create_invite, create_user};
+pub use db::{PasswordReset, admin_exists, backup, connect, connect_existing, create_invite, create_user, reset_password};
 pub use routes::router;
 
 use config::LiveKitConfig;
@@ -108,6 +108,8 @@ pub struct Inner {
     pub publish_locks: access::Locks,
     /// Вложения, пришедшие «вживую» тем, у кого нет READ_HISTORY.
     pub live_grants: live_grants::LiveGrants,
+    /// Как часто открытый поток событий перепроверяет, что сеанс не завершён.
+    pub session_recheck: Duration,
     /// true — сервис останавливается: потоки SSE закрываются (иначе graceful shutdown ждал бы их вечно).
     pub shutdown: watch::Sender<bool>,
 }
@@ -163,6 +165,7 @@ impl AppState {
                 voice_locks: access::Locks::default(),
                 publish_locks: access::Locks::default(),
                 live_grants: live_grants::LiveGrants::default(),
+                session_recheck: events::SESSION_RECHECK,
                 shutdown: watch::channel(false).0,
             }),
         }
@@ -183,6 +186,12 @@ impl AppState {
     /// Подключить RoomService (сразу после создания состояния).
     pub fn with_rooms(mut self, rooms: Arc<dyn voice::Rooms>) -> Self {
         Arc::get_mut(&mut self.inner).expect("with_rooms до клонирования состояния").rooms = rooms;
+        self
+    }
+
+    /// Другой период проверки сеанса в потоках событий (сразу после создания состояния).
+    pub fn with_session_recheck(mut self, period: Duration) -> Self {
+        Arc::get_mut(&mut self.inner).expect("with_session_recheck до клонирования состояния").session_recheck = period;
         self
     }
 

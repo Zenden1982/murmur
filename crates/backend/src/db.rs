@@ -127,6 +127,47 @@ pub async fn admin_exists(pool: &SqlitePool) -> anyhow::Result<bool> {
     Ok(n > 0)
 }
 
+/// Итог сброса пароля. Без Debug — чтобы пароль случайно не попал в журнал.
+pub struct PasswordReset {
+    /// Ник, как в базе: для входа нужен именно он.
+    pub name: String,
+    pub password: String,
+}
+
+/// Сбросить забытый пароль (CLI: `backend reset-password`): новый временный пароль, все сеансы завершены.
+/// Ник — точный, а если такого нет — без учёта регистра (и русского). Пароль возвращается только после COMMIT.
+pub async fn reset_password(pool: &SqlitePool, name: &str) -> anyhow::Result<PasswordReset> {
+    let want = name.trim();
+    let password = security::new_invite_code();
+    let hash = {
+        let password = password.clone();
+        tokio::task::spawn_blocking(move || security::hash_password(&password)).await??
+    };
+    // Сначала чтение, потом запись: право записи берётся сразу, иначе чужая запись между ними сорвала бы сброс.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let users: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM users ORDER BY id").fetch_all(&mut *tx).await?;
+    let (id, name) = find_by_name(users, want)?;
+    anyhow::ensure!(id != 0, "«{name}» — служебная запись, пароля у неё нет");
+    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?").bind(hash).bind(id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(PasswordReset { name, password })
+}
+
+/// Человек с этим ником: точное совпадение важнее совпадения без учёта регистра.
+fn find_by_name(mut users: Vec<(i64, String)>, want: &str) -> anyhow::Result<(i64, String)> {
+    if let Some(i) = users.iter().position(|(_, n)| n == want) {
+        return Ok(users.swap_remove(i));
+    }
+    let lower = want.to_lowercase();
+    users.retain(|(_, n)| n.to_lowercase() == lower);
+    if users.len() > 1 {
+        let names: Vec<String> = users.iter().map(|(_, n)| format!("«{n}»")).collect();
+        anyhow::bail!("подходят несколько ников: {} — укажите точный", names.join(", "));
+    }
+    users.pop().ok_or_else(|| anyhow::anyhow!("нет пользователя с ником «{want}» (нужен ник для входа, а не отображаемое имя)"))
+}
+
 /// Создать пользователя напрямую (CLI: `backend create-admin`).
 pub async fn create_user(
     pool: &SqlitePool,

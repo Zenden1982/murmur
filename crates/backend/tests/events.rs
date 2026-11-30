@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
@@ -12,6 +14,7 @@ use backend::{
     voice,
 };
 use common::*;
+use http_body_util::BodyExt;
 use proto::{AccessTarget, ChannelLayout, ServerEvent, VoiceRoster, perm};
 use serde_json::json;
 use tower::ServiceExt;
@@ -53,6 +56,49 @@ impl Stream {
             }
         }
     }
+}
+
+const RECHECK: Duration = Duration::from_millis(50);
+
+async fn logout_all(t: &T, tok: &str) {
+    assert_eq!(t.call(Method::POST, "/auth/logout-all", Some(tok), None).await.0, StatusCode::NO_CONTENT);
+}
+
+/// Срок проверки подошёл, пока событий не было: первое же событие завершённому сеансу не уходит.
+#[tokio::test]
+async fn ended_session_gets_no_overdue_event() {
+    let t = setup_with_recheck(RECHECK).await;
+    let (a, id) = t.user("okabe").await;
+    let mut s = Stream::open(&t, &a).await;
+    logout_all(&t, &a).await;
+    tokio::time::sleep(RECHECK * 2).await;
+    publish(&t.state, Audience::User(id), ServerEvent::FriendsChanged);
+    let frame = tokio::time::timeout(Duration::from_secs(5), s.body.frame()).await.expect("поток не закрылся");
+    assert!(frame.is_none(), "событие ушло после завершения сеанса");
+}
+
+/// События идут чаще периода проверки: живой сеанс их получает, а завершённый всё равно закрывается.
+#[tokio::test]
+async fn busy_stream_closes_after_session_end() {
+    let t = setup_with_recheck(RECHECK).await;
+    let (a, id) = t.user("okabe").await;
+    let mut s = Stream::open(&t, &a).await;
+    let state = t.state.clone();
+    let busy = tokio::spawn(async move {
+        loop {
+            publish(&state, Audience::User(id), ServerEvent::FriendsChanged);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let alive = tokio::time::Instant::now();
+    while alive.elapsed() < RECHECK * 6 {
+        s.next_data().await;
+    }
+    logout_all(&t, &a).await;
+    tokio::time::timeout(Duration::from_secs(5), async { while s.body.frame().await.is_some() {} })
+        .await
+        .expect("поток не закрылся");
+    busy.abort();
 }
 
 async fn text_channel(t: &T, tok: &str, server: i64) -> i64 {
@@ -175,7 +221,6 @@ async fn old_client_events_shape() {
     next_event(&mut body, &mut buf).await;
     say(&t, &a.0, ca, "x").await;
     // сырой JSON: старый клиент 0.2.x читает type/message/{id,channel_id,author{id,name},content,created_at}
-    use http_body_util::BodyExt;
     while !buf.contains("message_created") {
         let f = body.frame().await.unwrap().unwrap();
         if let Ok(d) = f.into_data() {

@@ -132,5 +132,25 @@ lib() { MURMUR_LIB=1 . "$INSTALL"; }
   rm -rf "$T"
   exit $FAILS ) || FAILS=$((FAILS+1))
 
+# ── reset_password_needs_one_name: ник с пробелом без кавычек не должен сбросить пароль другому
+( lib
+  T=$(mktemp -d); CALL="$T/call"
+  dc() { printf '%s\n' "$@" > "$CALL"; return "${DC_CODE:-0}"; }
+  # заглушка и на случай, если команда не распознана и main пошёл бы ставить сервер
+  cmd_install() { echo "cmd_install вызван"; return 0; }
+  out=$(main reset-password 2>&1); code=$?
+  check "reset-password без ника: ошибка с подсказкой" '[ $code -ne 0 ] && [ ! -e "$CALL" ] && printf "%s" "$out" | grep -q "murmur reset-password"'
+  out=$(main reset-password "" 2>&1); code=$?
+  check "reset-password с пустым ником: ошибка" '[ $code -ne 0 ] && [ ! -e "$CALL" ]'
+  out=$(main reset-password Иван Петров 2>&1); code=$?
+  check "reset-password: два слова без кавычек — ошибка про кавычки" '[ $code -ne 0 ] && [ ! -e "$CALL" ] && printf "%s" "$out" | grep -q "кавычк"'
+  out=$(main reset-password "Иван Петров" 2>&1); code=$?
+  WANT=$(printf '%s\n' exec -T backend backend reset-password -- "Иван Петров")
+  check "reset-password: ник целиком, после --" '[ $code -eq 0 ] && [ "$(cat "$CALL")" = "$WANT" ]'
+  out=$(DC_CODE=1; main reset-password neo 2>&1); code=$?
+  check "reset-password: ошибка бэкенда — код ≠ 0" '[ $code -ne 0 ] && grep -qx neo "$CALL"'
+  rm -rf "$T"
+  exit $FAILS ) || FAILS=$((FAILS+1))
+
 echo "итого: ошибок $FAILS"
 [ "$FAILS" -eq 0 ] && echo PASS
