@@ -81,7 +81,7 @@ pub fn router(state: AppState) -> Router {
             post(chat::upload).layer(DefaultBodyLimit::max(limits::FILE_MAX_BYTES + 64 * 1024)),
         )
         .route("/attachments/{id}", get(chat::get_attachment))
-        .route("/messages/{id}", delete(chat::delete_message))
+        .route("/messages/{id}", delete(chat::delete_message).patch(chat::edit_message))
         .route("/messages/{id}/reactions/{name}", axum::routing::put(chat::put_reaction).delete(chat::delete_reaction))
         .route("/events", get(events::events))
         .route("/friends", get(friends::get))

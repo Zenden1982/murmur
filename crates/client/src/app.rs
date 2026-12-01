@@ -739,7 +739,7 @@ impl App {
             use proto::{QuoteKind, ReplyQuote};
             let quote = |author: (i64, &str), kind, text: &str| {
                 let author = proto::Author { id: author.0, name: author.1.into(), display_name: None, avatar: None };
-                Some(ReplyQuote::Message { author, kind, text: text.into() })
+                Some(ReplyQuote::Message { author, kind, text: text.into(), edited_at: None })
             };
             let reply = |to: i64, quote, m: proto::Message| proto::Message { reply_to: Some(to), quote, ..m };
             let (me, mayuri, kurisu) = ((1, "tester"), (2, "mayuri"), (3, "kurisu"));

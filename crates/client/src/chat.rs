@@ -106,6 +106,8 @@ enum Ev {
     WinPage { channel: i64, generation: u64, req: u64, side: Side, res: ApiResult<Vec<Message>> },
     /// Последние сообщения канала — для проверки, что между окном и лентой нет пропуска.
     WinLatest { channel: i64, generation: u64, req: u64, res: ApiResult<Vec<Message>> },
+    /// Страница уже загруженного участка — сверить его после обрыва (`req` — `Refresh::req`).
+    Refresh { channel: i64, generation: u64, req: u64, res: ApiResult<Vec<Message>> },
     Server(ServerEvent),
     Disconnected { reason: String, fatal: bool },
     /// Картинка вложения; для анимированного GIF — ещё и его байты (кадры декодируются по требованию).
@@ -115,6 +117,11 @@ enum Ev {
     Anim { key: String, res: Result<(Vec<ColorImage>, Vec<u32>), String> },
     Attach { channel: i64, generation: u64, res: Vec<Result<Prepared, String>> },
     Notice(String),
+    /// Ответ на правку сообщения.
+    /// `req` — `Editing::req`.
+    Edited { channel: i64, generation: u64, mid: i64, req: u64, res: ApiResult<Message> },
+    /// Ответ на запрос страницы уже разобран; `conn` — номер подключения, при котором она запрошена.
+    PageDone { channel: i64, conn: u64 },
     /// Ответ на удаление сообщения.
     Deleted { channel: i64, mid: i64, res: ApiResult<()> },
 }
@@ -193,6 +200,8 @@ struct Log {
     sync: u64,
     place: Option<Place>,
     place_tries: u8,
+    /// Прокрутка внизу: лента следует за новыми сообщениями.
+    at_bottom: bool,
     /// Верхняя видимая строка: id и её низ относительно верха ленты.
     visible: Option<(i64, f32)>,
 }
@@ -282,6 +291,7 @@ struct RowKey {
     reactions: usize,
     attachments: usize,
     quote: bool,
+    editing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -337,6 +347,83 @@ enum Img {
     Failed(String),
 }
 
+/// Что известно об изменениях сообщений канала.
+#[derive(Default)]
+struct Known {
+    deleted: HashSet<i64>,
+    /// Последняя правка: текст и её время.
+    edits: HashMap<i64, (String, i64)>,
+}
+
+impl Known {
+    /// Убрать удалённые сообщения, поставить новый текст; доступные цитаты — так же («недоступно» не меняется).
+    fn apply(&self, msgs: &mut Vec<Message>) {
+        msgs.retain(|m| !self.deleted.contains(&m.id));
+        for m in msgs {
+            if let Some((text, at)) = self.edits.get(&m.id)
+                && m.edited_at < Some(*at)
+            {
+                m.content = text.clone();
+                m.edited_at = Some(*at);
+            }
+            let Some(orig) = m.reply_to.filter(|_| m.quote.is_some()) else { continue };
+            if self.deleted.contains(&orig) {
+                m.quote = Some(ReplyQuote::Deleted);
+            } else if let Some(ReplyQuote::Message { kind, text, edited_at, .. }) = &mut m.quote
+                && let Some((new, at)) = self.edits.get(&orig)
+                && *edited_at < Some(*at)
+            {
+                (*kind, *text) = proto::quote_text(new);
+                *edited_at = Some(*at);
+            }
+        }
+    }
+}
+
+/// Правка своего сообщения прямо в ленте (одна на весь чат).
+struct Editing {
+    channel: i64,
+    id: i64,
+    text: String,
+    /// Текст до правки.
+    original: String,
+    error: Option<String>,
+    saving: bool,
+    /// Номер последнего сохранения: ответы прежних не подходят.
+    req: u64,
+    /// Поставить фокус в поле и показать его целиком.
+    focus: bool,
+}
+
+impl Editing {
+    /// Сообщение изменили с другого ПК: нетронутая правка показывает новый текст, набранное остаётся.
+    fn update(&mut self, text: &str) {
+        if !self.saving && self.text == self.original {
+            self.text = text.to_string();
+            self.original = text.to_string();
+        }
+    }
+}
+
+/// Забрать нажатие без модификаторов. Смотрит на само нажатие: `consume_key` пропускает лишние Shift и Alt, а
+/// `InputState::modifiers` — состояние на конец кадра, когда Shift уже могли отпустить.
+fn take_plain_key(i: &mut egui::InputState, key: Key) -> bool {
+    let before = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. } if *k == key && modifiers.is_none()));
+    i.events.len() != before
+}
+
+/// Сверка загруженного с сервером после обрыва: пока связи не было, сообщения могли удалить или изменить.
+struct Refresh {
+    req: u64,
+    /// Поколение канала в начале сверки: сменилось — ответы не подойдут, и сверку надо начать заново.
+    generation: u64,
+    /// Загруженные участки (первый и последний id). Сверяется последний в списке, от новых сообщений к старым.
+    ranges: Vec<(i64, i64)>,
+    /// Реакции этих сообщений изменились уже во время сверки: в странице они могут быть старыми.
+    reacted: HashSet<i64>,
+}
+
 pub struct Chat {
     rt: tokio::runtime::Handle,
     ctx: egui::Context,
@@ -349,8 +436,22 @@ pub struct Chat {
     live_only: HashSet<i64>,
     /// Ранние сообщения по каналам: раскладки ещё не загружены, и неизвестно, какие каналы без истории (до `end_early`).
     early: Option<HashMap<i64, Vec<Message>>>,
-    /// Удалённые сообщения по каналам: запоздавший ответ не вернёт ни сообщение, ни его цитату (`apply_deleted`).
-    deleted: HashMap<i64, HashSet<i64>>,
+    /// Удаления и правки по каналам: запоздавший ответ не вернёт ни сообщение, ни старый текст, ни цитату.
+    known: HashMap<i64, Known>,
+    editing: Option<Editing>,
+    /// Незаконченные правки других сообщений: текст не теряется, пока их не откроют снова.
+    parked: HashMap<i64, Editing>,
+    /// Номер последнего сохранения правки.
+    edit_req: u64,
+    /// Номер подключения к потоку событий (растёт и при Resync): старые ответы могли устареть.
+    conn: u64,
+    /// Поверх чата открыто окно: клавиши — ему.
+    modal: bool,
+    refreshes: HashMap<i64, Refresh>,
+    /// Номер последней сверки.
+    refresh_req: u64,
+    /// Каналы, которые надо сверить, когда их откроют.
+    stale: HashSet<i64>,
     window: Option<Win>,
     jump: Option<Jump>,
     /// Номер последнего перехода или окна.
@@ -457,7 +558,15 @@ impl Chat {
             drafts: HashMap::new(),
             live_only: HashSet::new(),
             early: Some(HashMap::new()),
-            deleted: HashMap::new(),
+            known: HashMap::new(),
+            editing: None,
+            parked: HashMap::new(),
+            edit_req: 0,
+            conn: 0,
+            modal: false,
+            refreshes: HashMap::new(),
+            refresh_req: 0,
+            stale: HashSet::new(),
             window: None,
             jump: None,
             jump_req: 0,
@@ -601,6 +710,30 @@ impl Chat {
                 let list = (id - 10..id + 45).zip(sample.iter().cycle()).map(|(id, m)| Message { id, created_at: m.created_at - 86_400 * 9, ..m.clone() }).collect();
                 self.on_around(Jump { req: 0, channel, id }, Ok(list));
             }
+            // правка: edit (последнее своё) | saveedit:<текст> | editfail (не сохранилось) | edited:<id> (пометка «(изменено)»)
+            ("edit", _) => {
+                let last = self.logs.get(&channel).and_then(|l| l.msgs.iter().rev().find(|m| self.can_edit(m))).cloned();
+                if let Some(m) = last {
+                    self.start_edit(channel, &m);
+                }
+            }
+            ("saveedit", text) => {
+                if let Some(e) = &mut self.editing {
+                    e.text = text.to_string();
+                }
+                self.save_edit();
+            }
+            ("editfail", _) => {
+                if let Some(e) = &mut self.editing {
+                    e.error = Some("Нет связи с сервером".into());
+                }
+            }
+            ("edited", id) => {
+                let id = id.parse().unwrap_or(0);
+                if let Some(text) = self.message(channel, id).map(|m| m.content.clone()) {
+                    self.on_edited(channel, id, &text, chrono::Utc::now().timestamp());
+                }
+            }
             ("hover", id) => self.hover_row = id.parse().ok(),
             ("confirm", _) => {
                 let last = self.logs.get(&channel).and_then(|l| l.msgs.iter().max_by_key(|m| m.id));
@@ -638,7 +771,11 @@ impl Chat {
         self.drafts.clear();
         self.live_only.clear();
         self.early = Some(HashMap::new());
-        self.deleted.clear();
+        self.known.clear();
+        self.editing = None;
+        self.parked.clear();
+        self.refreshes.clear();
+        self.stale.clear();
         self.window = None;
         self.jump = None;
         self.away = None;
@@ -699,6 +836,22 @@ impl Chat {
         });
     }
 
+    /// Запросить страницу истории; после ответа — `Ev::PageDone`.
+    fn spawn_page<T: Send + 'static>(
+        &self,
+        channel: i64,
+        fut: impl std::future::Future<Output = T> + Send + 'static,
+        wrap: impl FnOnce(T) -> Ev + Send + 'static,
+    ) {
+        let (tx, ctx, conn) = (self.tx.clone(), self.ctx.clone(), self.conn);
+        self.rt.spawn(async move {
+            let r = fut.await;
+            let _ = tx.send(wrap(r));
+            let _ = tx.send(Ev::PageDone { channel, conn });
+            ctx.request_repaint();
+        });
+    }
+
     fn generation(&self, channel: i64) -> u64 {
         self.generations.get(&channel).copied().unwrap_or(0)
     }
@@ -725,7 +878,7 @@ impl Chat {
             log.loading = true;
         }
         let api = self.api.clone();
-        self.spawn(async move { api.messages(channel, before, after).await }, move |res| Ev::History { channel, generation, mode, res });
+        self.spawn_page(channel, async move { api.messages(channel, before, after).await }, move |res| Ev::History { channel, generation, mode, res });
     }
 
     /// Канал открыт в UI: загрузить историю, если её ещё нет (без права её читать загружать нечего).
@@ -741,6 +894,8 @@ impl Chat {
 
     /// Канал сейчас на экране: загрузить историю; панели у поля ввода теперь его.
     fn show_channel(&mut self, channel: i64) {
+        // только при переходе в канал: после сбоя сверка не повторяется каждый кадр
+        let switched = self.shown != Some(channel);
         if let Some(old) = self.shown.replace(channel)
             && old != channel
         {
@@ -748,6 +903,9 @@ impl Chat {
             self.msg_menu = None;
             self.react_menu = None;
             self.react_picker = None;
+        }
+        if switched && self.stale.contains(&channel) {
+            self.start_refresh(channel);
         }
         self.open(channel);
     }
@@ -809,7 +967,11 @@ impl Chat {
     fn reset_log(&mut self, channel: i64) -> bool {
         self.leave_old_place(channel);
         *self.generations.entry(channel).or_default() += 1;
-        self.deleted.remove(&channel);
+        self.known.remove(&channel);
+        self.editing.take_if(|e| e.channel == channel);
+        self.parked.retain(|_, e| e.channel != channel);
+        self.refreshes.remove(&channel);
+        self.stale.remove(&channel);
         if let Some(early) = &mut self.early {
             early.remove(&channel);
         }
@@ -875,7 +1037,7 @@ impl Chat {
             self.jump_req += 1;
             let (req, generation, api) = (self.jump_req, self.generation(channel), self.api.clone());
             self.jump = Some(Jump { req, channel, id });
-            self.spawn(async move { api.messages_around(channel, id).await }, move |res| Ev::Around { channel, generation, req, res });
+            self.spawn_page(channel, async move { api.messages_around(channel, id).await }, move |res| Ev::Around { channel, generation, req, res });
         }
     }
 
@@ -956,7 +1118,7 @@ impl Chat {
         let (list, (start, end)) = match res {
             Ok(mut list) => {
                 let at = edges(&list, id, limits::HISTORY_PAGE as usize / 2);
-                self.drop_deleted(channel, &mut list);
+                self.apply_known(channel, &mut list);
                 (list, at)
             }
             Err(e) if e.code == "not_found" => (Vec::new(), (false, false)),
@@ -995,7 +1157,7 @@ impl Chat {
         };
         let (channel, req, api) = (w.channel, w.req, self.api.clone());
         let generation = self.generation(channel);
-        self.spawn(async move { api.messages(channel, before, after).await }, move |res| Ev::WinPage { channel, generation, req, side, res });
+        self.spawn_page(channel, async move { api.messages(channel, before, after).await }, move |res| Ev::WinPage { channel, generation, req, side, res });
     }
 
     /// Открыто ли ещё то окно, для которого пришёл ответ.
@@ -1007,7 +1169,7 @@ impl Chat {
         // край истории — по ответу сервера, пока из него ничего не убрано
         let page = res.map(|mut list| {
             let full = list.len() >= limits::HISTORY_PAGE as usize;
-            self.drop_deleted(channel, &mut list);
+            self.apply_known(channel, &mut list);
             (list, full)
         });
         let Some(w) = &mut self.window else { return };
@@ -1045,7 +1207,7 @@ impl Chat {
                 w.loading_newer = true;
                 let (req, api) = (w.req, self.api.clone());
                 let generation = self.generation(channel);
-                self.spawn(async move { api.messages(channel, None, None).await }, move |res| Ev::WinLatest { channel, generation, req, res });
+                self.spawn_page(channel, async move { api.messages(channel, None, None).await }, move |res| Ev::WinLatest { channel, generation, req, res });
                 if let Some(w) = &mut self.window {
                     w.tail = true;
                 }
@@ -1068,7 +1230,7 @@ impl Chat {
         };
         let full = list.len() >= limits::HISTORY_PAGE as usize;
         let first = list.first().map(|m| m.id);
-        self.drop_deleted(channel, &mut list);
+        self.apply_known(channel, &mut list);
         let solid = self.logs.get(&channel).and_then(|l| l.solid.or(l.msgs.last().map(|m| m.id)));
         match (first, solid) {
             // страница целиком новее непрерывной части: между ними может быть пропуск, а старое загрузится снова
@@ -1130,7 +1292,7 @@ impl Chat {
     fn store(&mut self, message: Message) {
         let channel = message.channel_id;
         let mut list = vec![message];
-        self.drop_deleted(channel, &mut list);
+        self.apply_known(channel, &mut list);
         let Some(message) = list.pop() else { return };
         if self.live_only.contains(&channel) {
             merge(&mut self.logs.entry(channel).or_default().msgs, vec![message]);
@@ -1151,10 +1313,29 @@ impl Chat {
         }
     }
 
-    /// Применить известные удаления к только что полученным сообщениям.
-    fn drop_deleted(&self, channel: i64, list: &mut Vec<Message>) {
-        if let Some(deleted) = self.deleted.get(&channel) {
-            apply_deleted(list, deleted);
+    /// Применить известные удаления и правки к только что полученным сообщениям.
+    fn apply_known(&self, channel: i64, list: &mut Vec<Message>) {
+        if let Some(known) = self.known.get(&channel) {
+            known.apply(list);
+        }
+    }
+
+    /// Текст сообщения изменили (пришло событие или ответ на мою правку): обновить его и цитаты везде, где они есть.
+    fn on_edited(&mut self, channel: i64, mid: i64, text: &str, at: i64) {
+        let known = self.known.entry(channel).or_default();
+        if known.edits.get(&mid).is_some_and(|(_, old)| *old >= at) {
+            return;
+        }
+        known.edits.insert(mid, (text.to_string(), at));
+        if let Some(e) = self.editing.as_mut().filter(|e| e.id == mid) {
+            e.update(text);
+        }
+        if let Some(list) = self.early.as_mut().and_then(|e| e.get_mut(&channel)) {
+            known.apply(list);
+        }
+        let window = self.window.as_mut().filter(|w| w.channel == channel).map(|w| &mut w.log);
+        for log in window.into_iter().chain(self.logs.get_mut(&channel)) {
+            known.apply(&mut log.msgs);
         }
     }
 
@@ -1177,7 +1358,10 @@ impl Chat {
     /// Следующее событие сервера. Остальное (ответы, картинки) разбирается здесь же, строго по порядку очереди:
     /// приложение сверяет событие с моделью, отдаёт в `on_server`, применяет к модели и только потом берёт следующее.
     pub fn next_event(&mut self) -> Option<ServerEvent> {
-        while let Ok(ev) = self.rx.try_recv() {
+        loop {
+            // после каждого ответа и события: любое могло начать ленту заново
+            self.restart_refreshes();
+            let Ok(ev) = self.rx.try_recv() else { break };
             match ev {
                 Ev::History { channel, generation, mode, res } => {
                     if generation == self.generation(channel) {
@@ -1217,8 +1401,8 @@ impl Chat {
                             log.outbox.retain(|o| o.local != local);
                             if current {
                                 let mut list = vec![msg];
-                                if let Some(deleted) = self.deleted.get(&channel) {
-                                    apply_deleted(&mut list, deleted);
+                                if let Some(known) = self.known.get(&channel) {
+                                    known.apply(&mut list);
                                 }
                                 merge(&mut log.msgs, list);
                                 // после отправки успели перейти к старому сообщению — не уводить
@@ -1232,6 +1416,11 @@ impl Chat {
                                 o.state = OutState::Failed(if o.gone { "Исходное сообщение удалено".into() } else { err_text(&e) });
                             }
                         }
+                    }
+                }
+                Ev::Refresh { channel, generation, req, res } => {
+                    if generation == self.generation(channel) && self.refreshes.get(&channel).is_some_and(|r| r.req == req) {
+                        self.on_refresh(channel, res);
                     }
                 }
                 Ev::Server(e) => return Some(e),
@@ -1304,6 +1493,44 @@ impl Chat {
                     }
                 }
                 Ev::Notice(text) => self.notice = Some((text, self.ctx.input(|i| i.time))),
+                Ev::PageDone { channel, conn } => {
+                    // страницу прочитали до переподключения: пропущенных изменений в ней может не быть
+                    if conn != self.conn && !self.live_only.contains(&channel) {
+                        self.refresh_again(channel);
+                    }
+                }
+                Ev::Edited { channel, generation, mid, req, res } => {
+                    let saved = |e: &Editing| e.id == mid && e.req == req && e.saving;
+                    // человек уже пишет дальше (сообщение или в другом поле) — фокус не забирать
+                    let composer = Id::new(("composer", channel));
+                    let idle = self.drafts.get(&channel).is_none_or(|d| d.text.is_empty() && d.images.is_empty() && d.reply.is_none())
+                        && self.ctx.memory(|m| m.focused().is_none_or(|f| f == composer));
+                    let shown = self.editing.as_ref().is_some_and(saved);
+                    let (error, mut failed) = (res.as_ref().err().map(err_text), false);
+                    let mine = self.editing.iter_mut().chain(self.parked.values_mut()).find(|e| saved(e));
+                    match res {
+                        Ok(m) => {
+                            self.editing.take_if(|e| saved(e));
+                            self.parked.retain(|_, e| !saved(e));
+                            if let Some(at) = m.edited_at.filter(|_| generation == self.generation(channel)) {
+                                self.on_edited(channel, mid, &m.content, at);
+                            }
+                        }
+                        Err(e) => match mine {
+                            Some(edit) => {
+                                edit.saving = false;
+                                edit.error = Some(err_text(&e));
+                                edit.focus = shown && idle;
+                                failed = !edit.focus;
+                            }
+                            None => failed = true,
+                        },
+                    }
+                    // поля правки на экране может и не быть
+                    if let Some(text) = error.filter(|_| failed) {
+                        self.notice = Some((format!("Не удалось изменить сообщение: {text}"), self.ctx.input(|i| i.time)));
+                    }
+                }
                 Ev::Deleted { channel, mid, res } => match res {
                     Ok(()) => self.remove_message(channel, mid),
                     Err(e) => self.notice = Some((format!("Не удалось удалить: {}", err_text(&e)), self.ctx.input(|i| i.time))),
@@ -1334,8 +1561,8 @@ impl Chat {
         let more = full_page(&list);
         // края страницы — по ответу сервера, пока из него ничего не убрано
         let (first, last) = (list.first().map(|m| m.id), list.last().map(|m| m.id));
-        if let Some(deleted) = self.deleted.get(&channel) {
-            apply_deleted(&mut list, deleted);
+        if let Some(known) = self.known.get(&channel) {
+            known.apply(&mut list);
         }
         match mode {
             Mode::Latest => {
@@ -1370,11 +1597,17 @@ impl Chat {
     pub fn on_server(&mut self, e: &ServerEvent) {
         match e {
             ServerEvent::Hello | ServerEvent::Resync => {
+                self.conn += 1;
                 self.online = true;
                 self.stream_error = None;
                 // дочитать то, что могло прийти, пока потока не было
                 let loaded: Vec<i64> = self.logs.iter().filter(|(id, l)| l.loaded && !self.live_only.contains(*id)).map(|(id, _)| *id).collect();
                 for id in loaded {
+                    self.refreshes.remove(&id);
+                    self.stale.insert(id);
+                    if self.shown == Some(id) {
+                        self.start_refresh(id);
+                    }
                     let log = self.logs.entry(id).or_default();
                     log.sync += 1;
                     // прежняя дочитка не закончилась — граница остаётся её
@@ -1385,16 +1618,127 @@ impl Chat {
             }
             ServerEvent::MessageCreated { message } => self.store(message.clone()),
             ServerEvent::MessageDeleted { channel_id, message_id } => self.remove_message(*channel_id, *message_id),
+            ServerEvent::MessageEdited { channel_id, message_id, content, edited_at } => self.on_edited(*channel_id, *message_id, content, *edited_at),
             ServerEvent::ReactionsChanged { channel_id, message_id, reactions } => {
                 if let Some(m) = self.early.as_mut().and_then(|e| e.get_mut(channel_id)?.iter_mut().find(|m| m.id == *message_id)) {
                     m.reactions = reactions.clone();
                 }
                 self.update_message(*channel_id, *message_id, |m| m.reactions = reactions.clone());
+                if let Some(r) = self.refreshes.get_mut(channel_id) {
+                    r.reacted.insert(*message_id);
+                }
             }
             ServerEvent::UserUpdated { user } => self.users_in.push(user.clone()),
             ServerEvent::MemberUpserted { member, .. } => self.users_in.push(member.user.clone()),
             // серверы, каналы, голос — дело модели
             _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------ сверка после обрыва связи
+
+    /// Сверить всё загруженное в канале: основную ленту и окно — каждое само по себе, между ними может быть пропуск.
+    fn start_refresh(&mut self, channel: i64) {
+        self.stale.remove(&channel);
+        let window = self.window.as_ref().filter(|w| w.channel == channel).map(|w| &w.log);
+        let logs = window.into_iter().chain(self.logs.get(&channel));
+        let ranges: Vec<(i64, i64)> = logs.filter_map(|l| Some((l.msgs.first()?.id, l.msgs.last()?.id))).collect();
+        if ranges.is_empty() {
+            return;
+        }
+        self.refresh_req += 1;
+        self.refreshes.insert(channel, Refresh { req: self.refresh_req, generation: self.generation(channel), ranges, reacted: HashSet::new() });
+        self.fetch_refresh(channel);
+    }
+
+    /// Сверить канал заново: открытый — сразу, остальные — когда их откроют.
+    fn refresh_again(&mut self, channel: i64) {
+        self.refreshes.remove(&channel);
+        if self.shown == Some(channel) {
+            self.start_refresh(channel);
+        } else if self.logs.contains_key(&channel) {
+            self.stale.insert(channel);
+        }
+    }
+
+    /// Начать заново сверки, которые оборвала смена поколения.
+    fn restart_refreshes(&mut self) {
+        let lost: Vec<i64> = self.refreshes.iter().filter(|(ch, r)| r.generation != self.generation(**ch)).map(|(ch, _)| *ch).collect();
+        for channel in lost {
+            self.refresh_again(channel);
+        }
+    }
+
+    fn fetch_refresh(&self, channel: i64) {
+        let Some(r) = self.refreshes.get(&channel) else { return };
+        let Some((_, high)) = r.ranges.last().copied() else { return };
+        let (req, generation, api) = (r.req, self.generation(channel), self.api.clone());
+        self.spawn(async move { api.messages(channel, Some(high + 1), None).await }, move |res| Ev::Refresh { channel, generation, req, res });
+    }
+
+    /// Страница сервера против загруженного: чего в ней нет — удалено, остальное обновляется. Новое не добавляется,
+    /// чтобы в ленте не появился пропуск.
+    fn on_refresh(&mut self, channel: i64, res: ApiResult<Vec<Message>>) {
+        let Some(mut r) = self.refreshes.remove(&channel) else { return };
+        let Some((low, high)) = r.ranges.pop() else { return };
+        let mut page = match res {
+            Ok(page) => page,
+            Err(_) => {
+                // обычно снова пропала связь: сверим после переподключения или при следующем открытии
+                self.stale.insert(channel);
+                return;
+            }
+        };
+        let Some(first) = page.first().map(|m| m.id) else {
+            // всё удалено или отняли READ_HISTORY — по пустой странице не понять
+            // Набранная правка остаётся: закроется, если сообщение и правда удалено или доступа нет.
+            let (editing, parked) = (self.editing.take(), std::mem::take(&mut self.parked));
+            self.reload_history(channel);
+            (self.editing, self.parked) = (editing, parked);
+            return;
+        };
+        // неполная страница дошла до начала истории
+        let more = page.len() >= limits::HISTORY_PAGE as usize && first > low;
+        let from = if more { first } else { low };
+        let there: HashSet<i64> = page.iter().map(|m| m.id).collect();
+        let window = self.window.as_ref().filter(|w| w.channel == channel).map(|w| &w.log);
+        let loaded = window.into_iter().chain(self.logs.get(&channel)).flat_map(|l| l.msgs.iter().map(|m| m.id));
+        let gone: HashSet<i64> = loaded.filter(|id| (from..=high).contains(id) && !there.contains(id)).collect();
+        self.apply_known(channel, &mut page);
+        // внизу лента и так остаётся внизу, а привязка к строке оторвала бы её от новых сообщений
+        let away = self.away == Some(channel);
+        let window = self.window.as_mut().filter(|w| w.channel == channel).map(|w| (&mut w.log, false));
+        let main = self.logs.get_mut(&channel).map(|l| {
+            let follows = !away && (l.at_bottom || l.scroll_to_bottom);
+            (l, follows)
+        });
+        for (log, follows) in window.into_iter().chain(main) {
+            let mut fresh = Vec::new();
+            for m in &page {
+                if let Ok(i) = log.msgs.binary_search_by_key(&m.id, |x| x.id) {
+                    let reactions = if r.reacted.contains(&m.id) { &log.msgs[i].reactions } else { &m.reactions };
+                    let m = Message { reactions: reactions.clone(), ..m.clone() };
+                    if m != log.msgs[i] {
+                        fresh.push(m);
+                    }
+                }
+            }
+            // изменится что-то выше видимого — лента не должна прыгнуть
+            let changed = fresh.iter().map(|m| m.id).chain(log.msgs.iter().map(|m| m.id).filter(|id| gone.contains(id))).min();
+            if !follows && log.visible.is_some_and(|(id, _)| changed.is_some_and(|c| c < id)) {
+                log.hold();
+            }
+            merge(&mut log.msgs, fresh);
+        }
+        for id in gone {
+            self.remove_message(channel, id);
+        }
+        if more {
+            r.ranges.push((low, first - 1));
+        }
+        if !r.ranges.is_empty() {
+            self.refreshes.insert(channel, r);
+            self.fetch_refresh(channel);
         }
     }
 
@@ -1443,6 +1787,60 @@ impl Chat {
 
     fn reply_blocked(&self, channel: i64) -> bool {
         self.drafts.get(&channel).is_some_and(|d| reply_block(d, &self.rights).is_some())
+    }
+
+    /// Изменить можно только свой текст (стикер — нет) и только с правом писать.
+    fn can_edit(&self, m: &Message) -> bool {
+        m.author.id == self.me_id && m.sticker.is_none() && self.rights.send
+    }
+
+    /// Открыть правку сообщения в ленте. Набранное не теряется: эта же правка просто получает фокус, а незаконченная
+    /// правка другого сообщения откладывается, пока его не откроют снова.
+    fn start_edit(&mut self, channel: i64, m: &Message) {
+        self.msg_menu = None;
+        self.react_menu = None;
+        self.react_picker = None;
+        if let Some(e) = self.editing.as_mut().filter(|e| e.id == m.id) {
+            e.update(&m.content);
+            e.focus = !e.saving;
+            return;
+        }
+        if let Some(old) = self.editing.take().filter(|e| e.saving || e.text != e.original) {
+            self.parked.insert(old.id, old);
+        }
+        if let Some(mut e) = self.parked.remove(&m.id) {
+            e.focus = !e.saving;
+            self.editing = Some(e);
+            return;
+        }
+        // курсор в конец; прежняя отмена (Ctrl+Z) этого поля не нужна
+        let mut st = egui::text_edit::TextEditState::default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(m.content.chars().count()))));
+        st.store(&self.ctx, Id::new(("edit", m.id)));
+        self.editing = Some(Editing { channel, id: m.id, text: m.content.clone(), original: m.content.clone(), error: None, saving: false, req: 0, focus: true });
+    }
+
+    /// Сохранить правку. Текст прежний — просто закрыть; пустой без вложений — предложить удалить сообщение.
+    fn save_edit(&mut self) {
+        let Some((channel, mid)) = self.editing.as_ref().filter(|e| !e.saving).map(|e| (e.channel, e.id)) else { return };
+        let Some(m) = self.message(channel, mid).cloned() else { return };
+        let generation = self.generation(channel);
+        let Some(e) = &mut self.editing else { return };
+        let content = crate::emoji::expand_codes(e.text.trim());
+        // нетронутое не отправлять: сообщение могли изменить с другого ПК
+        if content == m.content || e.text == e.original {
+            self.editing = None;
+        } else if content.is_empty() && m.attachments.is_empty() {
+            self.delete_confirm = Some((channel, mid, delete_preview(&m)));
+        } else if content.chars().count() > limits::MESSAGE_MAX {
+            e.error = Some(format!("Сообщение длиннее {} символов.", limits::MESSAGE_MAX));
+        } else {
+            self.edit_req += 1;
+            let req = self.edit_req;
+            (e.saving, e.req, e.error) = (true, req, None);
+            let api = self.api.clone();
+            self.spawn(async move { api.edit_message(mid, content).await }, move |res| Ev::Edited { channel, generation, mid, req, res });
+        }
     }
 
     /// Исходное сообщение удалено: отправить то же самое обычным сообщением.
@@ -1541,19 +1939,20 @@ impl Chat {
 
     /// Убрать сообщение из ленты (удалено мной или пришло событие).
     fn remove_message(&mut self, channel: i64, mid: i64) {
-        let known = self.deleted.entry(channel).or_default();
-        known.insert(mid);
+        let known = self.known.entry(channel).or_default();
+        known.deleted.insert(mid);
+        known.edits.remove(&mid);
         if let Some(r) = self.drafts.get_mut(&channel).and_then(|d| d.reply.as_mut()).filter(|r| r.id == mid) {
             r.deleted = true;
         }
         if let Some(list) = self.early.as_mut().and_then(|e| e.get_mut(&channel)) {
-            apply_deleted(list, known);
+            known.apply(list);
         }
         let window = self.window.as_mut().filter(|w| w.channel == channel).map(|w| &mut w.log);
         for log in window.into_iter().chain(self.logs.get_mut(&channel)) {
             let deleted = log.msgs.iter().filter(|m| m.id == mid).flat_map(|m| m.attachments.iter().map(|a| a.id));
             log.deleted_attachments.extend(deleted);
-            apply_deleted(&mut log.msgs, known);
+            known.apply(&mut log.msgs);
             log.heights.remove(&mid);
         }
         if self.window.as_ref().is_some_and(|w| w.channel == channel && w.log.msgs.is_empty()) {
@@ -1565,6 +1964,8 @@ impl Chat {
         if self.delete_confirm.as_ref().is_some_and(|(_, id, _)| *id == mid) {
             self.delete_confirm = None;
         }
+        self.editing.take_if(|e| e.id == mid);
+        self.parked.remove(&mid);
     }
 
     fn ui_delete_confirm(&mut self, ui: &Ui) {
@@ -1594,6 +1995,10 @@ impl Chat {
             self.delete_message(channel, mid);
         } else if cancel || r == kit::ModalResult::Closed {
             self.delete_confirm = None;
+            // спросили из правки — вернуться в неё
+            if let Some(e) = self.editing.as_mut().filter(|e| e.id == mid) {
+                e.focus = true;
+            }
         }
     }
 
@@ -1605,6 +2010,9 @@ impl Chat {
     fn react(&mut self, channel: i64, mid: i64, name: String, on: bool) {
         let me = self.me_id;
         self.update_message(channel, mid, |m| crate::reactions::toggle(&mut m.reactions, &name, me, on));
+        if let Some(r) = self.refreshes.get_mut(&channel) {
+            r.reacted.insert(mid);
+        }
         let api = self.api.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1856,6 +2264,7 @@ impl Chat {
     pub fn ui(&mut self, ui: &mut Ui, ch: &Channel, modal: bool, people: &People) {
         // свои окна чата — тоже окна: подтверждение удаления и просмотр картинки
         let modal = modal || self.delete_confirm.is_some() || self.lightbox_open();
+        self.modal = modal;
         self.show_channel(ch.id);
         let composer_id = Id::new(("composer", ch.id));
         #[cfg(debug_assertions)]
@@ -2019,6 +2428,7 @@ impl Chat {
                         reactions: m.reactions.len(),
                         attachments: m.attachments.len(),
                         quote: m.reply_to.is_some(),
+                        editing: self.editing.as_ref().is_some_and(|e| e.id == m.id),
                     };
                     let top = ui.cursor().min.y;
                     let mut seen = |h: f32| {
@@ -2030,7 +2440,8 @@ impl Chat {
                             placed = Some((bottom - origin, h));
                         }
                     };
-                    if let Some(rh) = heights.get(&m.id).filter(|rh| rh.key == key) {
+                    // строка с полем правки рисуется всегда: иначе оно потеряет фокус
+                    if let Some(rh) = heights.get(&m.id).filter(|rh| rh.key == key && !key.editing) {
                         let clip = ui.clip_rect();
                         if top + rh.h < clip.top() - CULL_MARGIN || top > clip.bottom() + CULL_MARGIN {
                             ui.add_space(rh.h);
@@ -2109,6 +2520,7 @@ impl Chat {
                 }
             }
         }
+        log.at_bottom = offset >= bottom - BOTTOM_EPS;
         log.visible = visible.map(|(id, low)| (id, low - offset));
         let placing = log.place.is_some();
         // старые сообщения добавились сверху — сдвигаем прокрутку на их высоту (кадр перерисовывается без скачка)
@@ -2137,8 +2549,9 @@ impl Chat {
         }
         let near_top = out.state.offset.y < LOAD_OLDER_MARGIN;
         let shown = log.shown_frames > 3;
-        let settled = shown && out.content_size.y > out.inner_rect.height();
         let older_wanted = !log.reached_start && !log.loading_older && log.error.is_none() && !log.msgs.is_empty();
+        // всё загруженное удалено, а история ещё есть
+        let emptied = log.msgs.is_empty() && !log.reached_start && !log.loading && !log.loading_older && log.error.is_none() && !live_only;
         if let Some(w) = self.window.as_ref().filter(|w| w.channel == ch.id) {
             // короткое окно может целиком поместиться на экране — догружаем и тогда
             let older = shown && !placing && near_top && w.wants(Side::Older);
@@ -2149,8 +2562,11 @@ impl Chat {
             if newer {
                 self.fetch_window(Side::Newer);
             }
-        } else if settled && near_top && older_wanted {
+        } else if shown && near_top && older_wanted {
+            // и когда лента короче экрана: после сверки в ней могло остаться мало сообщений
             self.fetch(ch.id, Mode::Older);
+        } else if emptied {
+            self.fetch(ch.id, Mode::Latest);
         }
         if let Some(id) = arrived {
             self.flash = Some((id, ui.input(|i| i.time)));
@@ -2170,6 +2586,22 @@ impl Chat {
             FeedAct::Reply(mid) => {
                 if let Some(m) = self.message(ch.id, mid).cloned() {
                     self.start_reply(ch.id, &m);
+                    ui.memory_mut(|mem| mem.request_focus(Id::new(("composer", ch.id))));
+                }
+            }
+            FeedAct::Edit(mid) => {
+                if let Some(m) = self.message(ch.id, mid).cloned() {
+                    self.start_edit(ch.id, &m);
+                }
+            }
+            FeedAct::SaveEdit | FeedAct::CancelEdit => {
+                if matches!(act, FeedAct::SaveEdit) {
+                    self.save_edit();
+                } else {
+                    self.editing = None;
+                }
+                // закрыто или сохраняется — дальше можно писать; ошибка или вопрос — остаёмся в поле правки
+                if self.editing.as_ref().is_none_or(|e| e.saving) {
                     ui.memory_mut(|mem| mem.request_focus(Id::new(("composer", ch.id))));
                 }
             }
@@ -2198,6 +2630,7 @@ impl Chat {
     /// Одна строка ленты: шапка группы (аватар, имя, время) или продолжение, текст и картинки.
     fn message_row(&mut self, ui: &mut Ui, m: &Message, grouped: bool, people: &People) -> Option<FeedAct> {
         self.att_secondary = false;
+        let editing = self.editing.as_ref().is_some_and(|e| e.id == m.id);
         let author = people.resolve(crate::people::from_author(&m.author));
         let mut act = None;
         let gutter = 56.0;
@@ -2232,8 +2665,15 @@ impl Chat {
                     act = Some(FeedAct::Jump(orig));
                 }
                 let sticker = m.sticker.as_deref().and_then(crate::reactions::sticker_cat);
-                if !m.content.is_empty() && !(sticker.is_some() && crate::reactions::is_fallback(&m.content)) {
-                    crate::emoji::paint::label(ui, &m.content, t::font(15.0), t::p().text, true);
+                let mark = m.edited_at.map(|at| move |ui: &mut Ui| edited_mark(ui, m.id, at));
+                if editing {
+                    if let Some(a) = self.edit_box(ui, m.id) {
+                        act = Some(a);
+                    }
+                } else if !m.content.is_empty() && !(sticker.is_some() && crate::reactions::is_fallback(&m.content)) {
+                    crate::emoji::paint::label_then(ui, &m.content, t::font(15.0), t::p().text, true, mark);
+                } else if let Some(mark) = mark {
+                    mark(ui);
                 }
                 if let Some(cat) = sticker {
                     let (r, _) = ui.allocate_exact_size(vec2(STICKER, STICKER), Sense::hover());
@@ -2279,18 +2719,31 @@ impl Chat {
                 self.flash = None;
             }
         }
-        // ответить и удалить — при наведении (левее реакции) и по ПКМ на строке
-        let can_delete = m.author.id == self.me_id || self.rights.manage;
-        let can_reply = self.rights.send && self.rights.history && !self.live_only.contains(&m.channel_id);
+        // ответить, изменить и удалить — при наведении (левее реакции) и по ПКМ на строке; во время правки кнопки
+        // закрывали бы её поле
+        let can_delete = !editing && (m.author.id == self.me_id || self.rights.manage);
+        let can_edit = !editing && self.can_edit(m);
+        let can_reply = !editing && self.rights.send && self.rights.history && !self.live_only.contains(&m.channel_id);
         let menu_here = self.msg_menu.is_some_and(|(id, _)| id == m.id);
         if can_reply && (hovered || menu_here) {
-            let rr = Rect::from_center_size(pos2(row.right() - if can_delete { 90.0 } else { 56.0 }, row.top() + 14.0), vec2(30.0, 24.0));
+            let rr = Rect::from_center_size(pos2(row.right() - 56.0 - 34.0 * (can_delete as u8 + can_edit as u8) as f32, row.top() + 14.0), vec2(30.0, 24.0));
             let resp = ui.interact(rr, Id::new(("reply-btn", m.id)), Sense::click());
             ui.painter().rect_filled(rr, CornerRadius::same(8), if resp.hovered() { t::p().surface_2 } else { t::p().surface });
             ui.painter().rect_stroke(rr, CornerRadius::same(8), Stroke::new(1.0, t::p().border), StrokeKind::Inside);
             ui.painter().text(rr.center(), Align2::CENTER_CENTER, ph::ARROW_BEND_UP_LEFT, t::font(16.0), if resp.hovered() { t::p().text } else { t::p().text_muted });
             if resp.on_hover_text("Ответить").clicked() {
                 act = Some(FeedAct::Reply(m.id));
+            }
+        }
+        // своё сообщение можно и удалить: корзина правее
+        if can_edit && (hovered || menu_here) {
+            let er = Rect::from_center_size(pos2(row.right() - 90.0, row.top() + 14.0), vec2(30.0, 24.0));
+            let resp = ui.interact(er, Id::new(("edit-btn", m.id)), Sense::click());
+            ui.painter().rect_filled(er, CornerRadius::same(8), if resp.hovered() { t::p().surface_2 } else { t::p().surface });
+            ui.painter().rect_stroke(er, CornerRadius::same(8), Stroke::new(1.0, t::p().border), StrokeKind::Inside);
+            ui.painter().text(er.center(), Align2::CENTER_CENTER, ph::PENCIL_SIMPLE, t::font(16.0), if resp.hovered() { t::p().text } else { t::p().text_muted });
+            if resp.on_hover_text("Редактировать").clicked() {
+                act = Some(FeedAct::Edit(m.id));
             }
         }
         if can_delete && (hovered || menu_here) {
@@ -2320,6 +2773,9 @@ impl Chat {
                     if can_reply && kit::menu_item(ui, egui_phosphor::fill::ARROW_BEND_UP_LEFT, "Ответить", false).clicked() {
                         picked = Some(FeedAct::Reply(m.id));
                     }
+                    if can_edit && kit::menu_item(ui, egui_phosphor::fill::PENCIL_SIMPLE, "Редактировать", false).clicked() {
+                        picked = Some(FeedAct::Edit(m.id));
+                    }
                     if can_delete && kit::menu_item(ui, egui_phosphor::fill::TRASH, "Удалить сообщение", true).clicked() {
                         picked = Some(FeedAct::Delete { mid: m.id, confirm: !ui.input(|i| i.modifiers.shift) });
                     }
@@ -2334,7 +2790,7 @@ impl Chat {
         }
         // «добавить реакцию» (любой эмодзи; уже стоящие — нажатием на них) — при наведении, справа сверху строки
         let menu_open = self.react_menu == Some(m.id) || self.react_picker.is_some_and(|(id, _)| id == m.id);
-        if self.rights.can_react(false) && (hovered || menu_open) {
+        if self.rights.can_react(false) && !editing && (hovered || menu_open) {
             let br = Rect::from_center_size(pos2(row.right() - 22.0, row.top() + 14.0), vec2(30.0, 24.0));
             let resp = ui.interact(br, Id::new(("react-btn", m.id)), Sense::click());
             ui.painter().rect_filled(br, CornerRadius::same(8), if resp.hovered() || menu_open { t::p().surface_2 } else { t::p().surface });
@@ -2407,6 +2863,93 @@ impl Chat {
         act
     }
 
+    /// Поле правки вместо текста сообщения: Enter — сохранить, Shift+Enter — новая строка, Esc — отмена.
+    fn edit_box(&mut self, ui: &mut Ui, mid: i64) -> Option<FeedAct> {
+        let id = Id::new(("edit", mid));
+        // Esc сначала закрывает открытое поверх (как при отмене ответа, см. ui_composer)
+        let outside = self.overlay || egui::Popup::is_any_open(ui.ctx());
+        let own_esc = outside || self.emoji_menu || self.gif_menu || self.msg_menu.is_some() || self.react_picker.is_some();
+        let e = self.editing.as_mut()?;
+        let mut act = None;
+        let active = !self.modal && !e.saving && ui.memory(|m| m.has_focus(id));
+        if active && !own_esc && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if self.sticker_menu || self.react_menu.is_some() {
+                self.sticker_menu = false;
+                self.react_menu = None;
+            } else {
+                act = Some(FeedAct::CancelEdit);
+            }
+        }
+        // Shift+Enter — новая строка
+        if active && ui.input_mut(|i| take_plain_key(i, Key::Enter)) {
+            act = Some(FeedAct::SaveEdit);
+        }
+        let text_c = if e.saving { t::p().text_muted } else { t::p().text };
+        let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+            let job = ui.ctx().fonts_mut(|f| {
+                crate::emoji::paint::edit_job(buf.as_str(), t::font(15.0), text_c, wrap, |s| f.layout_no_wrap(s.to_string(), t::font(15.0), text_c).size().x)
+            });
+            ui.ctx().fonts_mut(|f| f.layout_job(job))
+        };
+        let border = if ui.memory(|m| m.has_focus(id)) { t::p().accent.gamma_multiply(0.7) } else { t::p().border };
+        let frame = Frame::new().fill(t::p().surface_2).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(kit::R_ROW)).inner_margin(Margin::symmetric(8, 4));
+        let field = frame.show(ui, |ui| {
+            let edit = TextEdit::multiline(&mut e.text)
+                .layouter(&mut layouter)
+                .id(id)
+                .interactive(!e.saving)
+                .frame(egui::Frame::NONE)
+                .desired_rows(1)
+                .desired_width(ui.available_width())
+                .font(t::font(15.0))
+                .margin(Margin::symmetric(4, 6))
+                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
+            let out = edit.show(ui);
+            crate::emoji::paint::overlay(ui.painter(), &out.galley, out.galley_pos, &t::font(15.0), crate::emoji::paint::EDIT_EMOJI_W - 2.0);
+        });
+        if let Some(error) = &e.error {
+            ui.label(RichText::new(format!("{}  {error}", ph::WARNING_CIRCLE)).size(13.0).color(t::p().danger_text));
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let hint = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).size(12.5).color(t::p().text_muted));
+                if e.saving {
+                    hint(ui, "Сохраняем…");
+                    return;
+                }
+                hint(ui, "Esc —");
+                if link(ui, "отмена").clicked() {
+                    act = Some(FeedAct::CancelEdit);
+                }
+                hint(ui, "· Enter —");
+                if link(ui, "сохранить").clicked() {
+                    act = Some(FeedAct::SaveEdit);
+                }
+                let n = e.text.chars().count();
+                if n > limits::MESSAGE_MAX - 300 {
+                    let color = if n > limits::MESSAGE_MAX { t::p().danger } else { t::p().text_muted };
+                    ui.label(RichText::new(format!("· {n} / {}", limits::MESSAGE_MAX)).size(12.5).color(color));
+                }
+            });
+        });
+        if e.focus && !self.modal && act.is_none() {
+            e.focus = false;
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.scroll_to_rect(field.response.rect.expand(32.0), None);
+        }
+        // иначе egui по Esc снимет с поля фокус ещё до кода выше
+        if !self.modal && !e.saving && act.is_none() {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+            if !own_esc && ui.memory(|m| m.has_focus(id)) {
+                self.takes_esc = Some(ui.ctx().cumulative_frame_nr());
+            }
+        }
+        act
+    }
+
     /// Цитата над текстом ответа: полоса слева, имя и одна строка. Высота во всех состояниях одна — удаление исходного
     /// не сдвигает ленту. true — на доступную цитату нажали.
     fn quote_line(&self, ui: &mut Ui, m: &Message, people: &People) -> bool {
@@ -2414,7 +2957,7 @@ impl Chat {
         let p = ui.painter();
         let (x, max, y) = (row.left() + 12.0, (row.width() - 12.0).max(8.0), row.center().y);
         let bar = |color| p.rect_filled(Rect::from_min_size(row.min, vec2(3.0, row.height())), CornerRadius::same(2), color);
-        let Some(ReplyQuote::Message { author, kind, text }) = &m.quote else {
+        let Some(ReplyQuote::Message { author, kind, text, .. }) = &m.quote else {
             bar(t::p().border);
             let label = if m.quote.is_some() { "Сообщение удалено" } else { "Исходное сообщение недоступно" };
             let mut job = egui::text::LayoutJob::simple_singleline(label.into(), t::font(13.0), t::p().text_faint);
@@ -2549,6 +3092,7 @@ impl Chat {
         let mut suggest_used: Option<String> = None;
         let mut emoji_anchor: Option<Rect> = None;
         let mut remove = None;
+        let mut edit_last = false;
         let mut bar = None;
         let d = self.drafts.entry(ch.id).or_default();
         let blocked = reply_block(d, &self.rights);
@@ -2684,6 +3228,19 @@ impl Chat {
                         } else {
                             d.reply = None;
                         }
+                    }
+                    // ↑ в пустом поле — изменить своё последнее сообщение
+                    if d.text.is_empty()
+                        && d.images.is_empty()
+                        && d.reply.is_none()
+                        && !modal
+                        && !own_esc
+                        && !self.sticker_menu
+                        && self.react_menu.is_none()
+                        && ui.memory(|m| m.has_focus(id))
+                        && ui.input_mut(|i| take_plain_key(i, Key::ArrowUp))
+                    {
+                        edit_last = true;
                     }
                     let can_send = blocked.is_none() && (!d.text.trim().is_empty() || !d.images.is_empty());
                     let w = ui.available_width() - 40.0;
@@ -2885,6 +3442,12 @@ impl Chat {
             self.sticker_menu = false;
             self.send_sticker(ch.id, sid);
         }
+        if edit_last {
+            let last = self.feed(ch.id).msgs.clone().into_iter().rev().find(|m| self.can_edit(m));
+            if let Some(m) = last {
+                self.start_edit(ch.id, &m);
+            }
+        }
         if pick {
             self.pick_files(ch.id);
         }
@@ -2987,6 +3550,10 @@ enum FeedAct {
     ReloadImage(i64),
     /// Ответить на сообщение.
     Reply(i64),
+    /// Открыть правку сообщения, сохранить её, отменить.
+    Edit(i64),
+    SaveEdit,
+    CancelEdit,
     /// Перейти к исходному сообщению.
     Jump(i64),
     /// «Повторить» загрузку страницы окна.
@@ -2996,6 +3563,13 @@ enum FeedAct {
     React { mid: i64, name: String, on: bool },
     /// Удалить сообщение: `confirm` — сначала спросить (Shift+клик — сразу).
     Delete { mid: i64, confirm: bool },
+}
+
+/// Пометка «(изменено)»; время правки — при наведении.
+fn edited_mark(ui: &mut Ui, mid: i64, at: i64) {
+    let label = egui::Label::new(RichText::new(" (изменено)").size(11.0).color(t::p().text_faint)).selectable(false);
+    let rect = ui.add(label).rect;
+    ui.interact(rect, Id::new(("edited", mid)), Sense::hover()).on_hover_text(format!("Изменено {}", local(at).format("%d.%m.%Y %H:%M")));
 }
 
 /// Высота строки цитаты.
@@ -3496,21 +4070,26 @@ fn ctrl_v_down() -> bool {
 
 // ------------------------------------------------------------ мелочи
 
-/// Убрать удалённые сообщения, а доступные цитаты этих сообщений заменить на «удалено» («недоступно» не меняется).
-fn apply_deleted(msgs: &mut Vec<Message>, deleted: &HashSet<i64>) {
-    msgs.retain(|m| !deleted.contains(&m.id));
-    for m in msgs {
-        if m.quote.is_some() && m.reply_to.is_some_and(|id| deleted.contains(&id)) {
-            m.quote = Some(ReplyQuote::Deleted);
-        }
-    }
-}
-
-/// Вставить/обновить сообщения, сохраняя порядок по id.
+/// Вставить/обновить сообщения, сохраняя порядок по id. Более новый текст старым не заменяется.
 fn merge(list: &mut Vec<Message>, new: Vec<Message>) {
-    for m in new {
+    for mut m in new {
         match list.binary_search_by_key(&m.id, |x| x.id) {
-            Ok(i) => list[i] = m,
+            Ok(i) => {
+                if list[i].edited_at > m.edited_at {
+                    m.content = std::mem::take(&mut list[i].content);
+                    m.edited_at = list[i].edited_at;
+                }
+                // цитата — так же; «недоступно» (её нет) не заменяется
+                let newer = match (&list[i].quote, &m.quote) {
+                    (Some(ReplyQuote::Deleted), Some(ReplyQuote::Message { .. })) => true,
+                    (Some(ReplyQuote::Message { edited_at: old, .. }), Some(ReplyQuote::Message { edited_at: new, .. })) => old > new,
+                    _ => false,
+                };
+                if newer {
+                    m.quote = list[i].quote.take();
+                }
+                list[i] = m;
+            }
             Err(i) => list.insert(i, m),
         }
     }
@@ -3742,6 +4321,9 @@ mod tests {
         size: egui::Vec2,
         /// Открытое меню egui вне чата: рисуется до чата (true) или после (false).
         popup: Option<bool>,
+        mods: Modifiers,
+        /// Модификаторы отпустили в том же кадре, сразу после клавиши.
+        released: bool,
     }
 
     impl OnScreen {
@@ -3752,15 +4334,16 @@ mod tests {
             chat.open(1);
             history(&mut chat, 0, vec![]);
             chat.drafts.entry(1).or_default().text = text.into();
-            Self { _rt: rt, chat, people, window, size: vec2(880.0, 560.0), popup: None }
+            Self { _rt: rt, chat, people, window, size: vec2(880.0, 560.0), popup: None, mods: Modifiers::NONE, released: false }
         }
 
         /// Кадр; возвращает, досталось ли нажатие `key` окну (оно рисуется после чата).
         fn frame(&mut self, key: Option<Key>) -> bool {
-            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            let mods = self.mods;
+            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods };
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), self.size)),
-                events: key.into_iter().map(press).collect(),
+                events: std::iter::once(egui::Event::ModifiersChanged(mods)).chain(key.into_iter().map(press)).chain(self.released.then_some(egui::Event::ModifiersChanged(Modifiers::NONE))).collect(),
                 ..Default::default()
             };
             let ch: Channel = serde_json::from_value(serde_json::json!({ "id": 1, "name": "общий", "kind": "text", "server_id": 1 })).unwrap();
@@ -4145,7 +4728,7 @@ mod tests {
 
     /// Ответ `id` на сообщение `to` с цитатой.
     fn reply(id: i64, to: i64) -> Message {
-        let quote = ReplyQuote::Message { author: msg(to).author, kind: QuoteKind::Text, text: format!("m{to}") };
+        let quote = ReplyQuote::Message { author: msg(to).author, kind: QuoteKind::Text, text: format!("m{to}"), edited_at: None };
         Message { reply_to: Some(to), quote: Some(quote), ..msg(id) }
     }
 
@@ -4331,12 +4914,715 @@ mod tests {
         for drop in [Chat::clear_history, Chat::forget_channel] {
             let (_rt, mut c) = server_chat();
             c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 });
-            assert!(c.deleted.contains_key(&1));
+            assert!(c.known.contains_key(&1));
             drop(&mut c, 1);
-            assert!(!c.deleted.contains_key(&1));
+            assert!(!c.known.contains_key(&1));
             history(&mut c, 0, vec![msg(5)]);
             assert!(ids(&c).is_empty());
         }
+    }
+
+    fn edit_event(id: i64, text: &str, at: i64) -> ServerEvent {
+        ServerEvent::MessageEdited { channel_id: 1, message_id: id, content: text.into(), edited_at: at }
+    }
+
+    fn version(id: i64, text: &str, at: i64) -> Message {
+        Message { content: text.into(), edited_at: Some(at), ..msg(id) }
+    }
+
+    /// Тексты ленты канала 1 (у ответов — текст цитаты).
+    fn texts(c: &Chat) -> Vec<String> {
+        let text = |m: &Message| match &m.quote {
+            Some(ReplyQuote::Message { text, kind, .. }) => format!("> {kind:?} {text}"),
+            _ => m.content.clone(),
+        };
+        c.logs[&1].msgs.iter().map(text).collect()
+    }
+
+    #[test]
+    fn edit_changes_message_and_quotes() {
+        let (_rt, mut c) = server_chat();
+        c.on_server(&ServerEvent::MessageCreated { message: msg(5) });
+        c.open(1);
+        let closed = Message { quote: None, content: "без цитаты".into(), ..reply(8, 5) };
+        history(&mut c, 0, vec![msg(5), reply(7, 5), closed, reply(9, 4)]);
+        c.on_server(&edit_event(5, "новый\n текст", 10));
+        assert_eq!(texts(&c), ["новый\n текст", "> Text новый текст", "без цитаты", "> Text m4"]);
+        assert_eq!(c.logs[&1].msgs[0].edited_at, Some(10));
+        assert_eq!(c.early.as_ref().unwrap()[&1][0].content, "новый\n текст", "и в отложенных");
+        c.on_server(&edit_event(5, "", 11));
+        assert_eq!(texts(&c)[1], "> Attachment ", "остались только вложения");
+    }
+
+    #[test]
+    fn old_text_never_comes_back() {
+        let (_rt, mut c) = server_chat();
+        c.open(1);
+        // событие раньше истории, запрошенной до правки
+        c.on_server(&edit_event(5, "второй", 20));
+        history(&mut c, 0, vec![version(5, "первый", 10), reply(7, 5)]);
+        assert_eq!(texts(&c), ["второй", "> Text второй"]);
+        // прежнее событие, ответ истории и ответ на отправку
+        c.on_server(&edit_event(5, "первый", 10));
+        history(&mut c, 0, vec![version(5, "первый", 10)]);
+        c.on_server(&ServerEvent::MessageCreated { message: reply(8, 5) });
+        c.tx.send(Ev::Sent { channel: 1, generation: 0, local: 1, res: Ok(msg(5)) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert_eq!(texts(&c), ["второй", "> Text второй", "> Text второй"]);
+        // а более новый текст и цитату (событие пропущено) известная правка не портит
+        let quote = ReplyQuote::Message { author: msg(5).author, kind: QuoteKind::Text, text: "третий".into(), edited_at: Some(30) };
+        history(&mut c, 0, vec![version(5, "третий", 30), Message { quote: Some(quote), ..reply(7, 5) }]);
+        c.on_server(&edit_event(5, "второй", 20));
+        assert_eq!(texts(&c)[..2], ["третий", "> Text третий"]);
+        // более новый текст в ленте не заменяется старым и без события
+        history(&mut c, 0, vec![version(5, "второй с половиной", 25)]);
+        assert_eq!(texts(&c)[0], "третий");
+    }
+
+    #[test]
+    fn edits_are_forgotten_with_history() {
+        for drop in [Chat::clear_history, Chat::forget_channel] {
+            let (_rt, mut c) = server_chat();
+            c.open(1);
+            c.on_server(&edit_event(5, "тайна", 20));
+            drop(&mut c, 1);
+            c.on_server(&ServerEvent::MessageCreated { message: msg(5) });
+            c.open(1);
+            let generation = c.generation(1);
+            history(&mut c, generation, vec![msg(5)]);
+            assert_eq!(texts(&c), [msg(5).content]);
+        }
+    }
+
+    #[test]
+    fn edit_reaches_window() {
+        let (_rt, mut c) = windowed();
+        let id = win_ids(&c).unwrap()[0];
+        c.on_server(&edit_event(id, "в окне", 10));
+        assert_eq!(c.window.as_ref().unwrap().log.msgs[0].content, "в окне");
+    }
+
+    // ------------------------------------------------------------ правка своего сообщения
+
+    /// Чат сервера на экране, я — человек 1: моё 5, мой стикер 6, чужое 7.
+    fn own_messages() -> OnScreen {
+        let mut s = OnScreen::new("", false);
+        (s.chat.in_server, s.chat.me_id) = (true, 1);
+        let mut other = msg(7);
+        other.author.id = 2;
+        history(&mut s.chat, 0, vec![msg(5), Message { sticker: Some("cat-hello".into()), ..msg(6) }, other]);
+        s.frames();
+        assert!(s.focused());
+        s
+    }
+
+    /// То же, и открыта правка сообщения 5 с текстом `text`.
+    fn editing(text: &str) -> OnScreen {
+        let mut s = own_messages();
+        s.chat.start_edit(1, &msg(5));
+        s.chat.editing.as_mut().expect("правка открыта").text = text.into();
+        s.frames();
+        assert!(edit_focused(&s), "фокус в поле правки");
+        s
+    }
+
+    fn edit_focused(s: &OnScreen) -> bool {
+        s.chat.ctx.memory(|m| m.has_focus(Id::new(("edit", 5i64))))
+    }
+
+    fn edited(c: &mut Chat, mid: i64, res: ApiResult<Message>) {
+        let saving = c.editing.iter().chain(c.parked.values()).find(|e| e.id == mid);
+        let req = saving.map_or(0, |e| e.req);
+        edited_req(c, mid, req, res);
+    }
+
+    fn edited_req(c: &mut Chat, mid: i64, req: u64, res: ApiResult<Message>) {
+        c.tx.send(Ev::Edited { channel: 1, generation: 0, mid, req, res }).unwrap();
+        assert!(c.next_event().is_none());
+    }
+
+    fn edit_text(c: &Chat) -> Option<(i64, &str, bool)> {
+        c.editing.as_ref().map(|e| (e.id, e.text.as_str(), e.saving))
+    }
+
+    #[test]
+    fn enter_with_modifier_does_not_save() {
+        // курсор — после двух букв: там кончался прежний текст («m5»)
+        for (mods, text) in [(Modifiers::SHIFT, "но\nвый"), (Modifiers::ALT, "новый")] {
+            let mut s = editing("новый");
+            s.mods = mods;
+            s.frame(Some(Key::Enter));
+            assert_eq!(edit_text(&s.chat), Some((5, text, false)), "{mods:?}");
+        }
+        let mut s = own_messages();
+        s.mods = Modifiers::SHIFT;
+        s.frame(Some(Key::ArrowUp));
+        assert!(s.chat.editing.is_none(), "Shift+↑ — не правка");
+    }
+
+    #[test]
+    fn modifier_released_in_same_frame_still_counts() {
+        let mut s = editing("новый");
+        (s.mods, s.released) = (Modifiers::SHIFT, true);
+        s.frame(Some(Key::Enter));
+        assert_eq!(edit_text(&s.chat).map(|e| e.2), Some(false), "Shift+Enter не сохраняет");
+        let mut s = own_messages();
+        (s.mods, s.released) = (Modifiers::SHIFT, true);
+        s.frame(Some(Key::ArrowUp));
+        assert!(s.chat.editing.is_none());
+    }
+
+    /// Правку открыли и не трогали, а сообщение изменили с другого ПК: новый текст не затирается.
+    #[test]
+    fn untouched_edit_does_not_restore_old_text() {
+        let mut s = editing("m5");
+        s.chat.on_server(&edit_event(5, "с другого ПК", 10));
+        assert_eq!(edit_text(&s.chat), Some((5, "с другого ПК", false)));
+        // изменение нашла сверка, события не было
+        let fresh = version(5, "ещё новее", 20);
+        merge(&mut s.chat.logs.get_mut(&1).unwrap().msgs, vec![fresh.clone()]);
+        s.chat.start_edit(1, &fresh);
+        assert_eq!(edit_text(&s.chat), Some((5, "ещё новее", false)));
+        merge(&mut s.chat.logs.get_mut(&1).unwrap().msgs, vec![version(5, "самый новый", 30)]);
+        s.frames();
+        s.frame(Some(Key::Enter));
+        assert!(s.chat.editing.is_none(), "нетронутая правка закрывается без запроса");
+        // набранное не трогаем
+        let mut s = editing("моё");
+        s.chat.on_server(&edit_event(5, "с другого ПК", 10));
+        assert_eq!(edit_text(&s.chat), Some((5, "моё", false)));
+    }
+
+    #[test]
+    fn arrow_up_keeps_unsaved_edit() {
+        // правка открыта, фокус в пустом поле ввода
+        let mut s = editing("новый");
+        s.chat.ctx.memory_mut(|m| m.request_focus(Id::new(("composer", 1i64))));
+        s.frame(None);
+        s.frame(Some(Key::ArrowUp));
+        assert_eq!(edit_text(&s.chat), Some((5, "новый", false)));
+        s.frames();
+        assert!(edit_focused(&s), "вернулись в правку");
+        // правка сохраняется
+        s.frame(Some(Key::Enter));
+        s.frames();
+        s.frame(Some(Key::ArrowUp));
+        assert_eq!(edit_text(&s.chat), Some((5, "новый", true)));
+    }
+
+    #[test]
+    fn other_edit_does_not_lose_text() {
+        let mut s = editing("первый");
+        s.chat.start_edit(1, &msg(8));
+        s.chat.editing.as_mut().unwrap().text = "второй".into();
+        s.chat.start_edit(1, &msg(5));
+        assert_eq!(edit_text(&s.chat), Some((5, "первый", false)));
+        // сохраняется и не удалось, пока открыта другая
+        s.frames();
+        s.frame(Some(Key::Enter));
+        s.chat.start_edit(1, &msg(8));
+        assert_eq!(edit_text(&s.chat), Some((8, "второй", false)));
+        edited(&mut s.chat, 5, Err(api_error("network")));
+        s.chat.start_edit(1, &msg(5));
+        assert_eq!(edit_text(&s.chat), Some((5, "первый", false)));
+        assert!(s.chat.editing.as_ref().unwrap().error.is_some());
+        // удалённое и пропавшее не хранится
+        s.chat.start_edit(1, &msg(8));
+        s.chat.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 });
+        assert!(s.chat.parked.is_empty());
+        s.chat.start_edit(1, &msg(7));
+        assert!(!s.chat.parked.is_empty());
+        s.chat.clear_history(1);
+        assert!(s.chat.parked.is_empty() && s.chat.editing.is_none());
+    }
+
+    #[test]
+    fn old_save_answer_is_ignored() {
+        let mut s = editing("первый");
+        s.frame(Some(Key::Enter));
+        let old = s.chat.editing.as_ref().unwrap().req;
+        edited_req(&mut s.chat, 5, old, Err(api_error("network")));
+        s.frames();
+        s.chat.editing.as_mut().unwrap().text = "второй".into();
+        s.frame(Some(Key::Enter));
+        assert_ne!(s.chat.editing.as_ref().unwrap().req, old);
+        edited_req(&mut s.chat, 5, old, Ok(version(5, "первый", 10)));
+        assert_eq!(edit_text(&s.chat), Some((5, "второй", true)));
+    }
+
+    /// Ошибка сохранения не забирает фокус у того, кто уже пишет дальше.
+    #[test]
+    fn failed_edit_does_not_steal_focus() {
+        let mut s = editing("новый");
+        s.frame(Some(Key::Enter));
+        s.frames();
+        s.chat.drafts.entry(1).or_default().text = "при".into();
+        edited(&mut s.chat, 5, Err(api_error("network")));
+        s.frames();
+        assert!(s.focused() && !edit_focused(&s));
+        assert!(s.chat.editing.as_ref().unwrap().error.is_some() && s.chat.notice.is_some());
+        // и у другого поля приложения
+        let mut s = editing("новый");
+        s.frame(Some(Key::Enter));
+        s.frames();
+        s.chat.ctx.memory_mut(|m| m.request_focus(Id::new("поиск")));
+        edited(&mut s.chat, 5, Err(api_error("network")));
+        assert!(!s.chat.editing.as_ref().unwrap().focus);
+    }
+
+    #[test]
+    fn only_own_text_can_be_edited() {
+        let mut s = own_messages();
+        let can = |c: &Chat| c.logs[&1].msgs.iter().filter(|m| c.can_edit(m)).map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(can(&s.chat), [5]);
+        s.chat.rights.manage = true;
+        assert_eq!(can(&s.chat), [5], "чужое нельзя и модератору");
+        s.chat.rights.send = false;
+        assert!(can(&s.chat).is_empty());
+    }
+
+    #[test]
+    fn arrow_up_edits_last_own_message() {
+        let mut s = own_messages();
+        s.frame(Some(Key::ArrowUp));
+        let e = s.chat.editing.as_ref().expect("правка открыта");
+        assert_eq!((e.id, e.text.as_str()), (5, "m5"));
+        s.frames();
+        assert!(edit_focused(&s) && !s.focused());
+    }
+
+    #[test]
+    fn arrow_up_is_left_alone() {
+        let cases: [fn(&mut OnScreen); 5] = [
+            |s| s.chat.drafts.entry(1).or_default().text = "черновик".into(),
+            |s| s.chat.start_reply(1, &msg(5)),
+            |s| s.window = true,
+            |s| s.chat.emoji_menu = true,
+            |s| s.chat.me_id = 3,
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let mut s = own_messages();
+            case(&mut s);
+            s.frame(Some(Key::ArrowUp));
+            assert!(s.chat.editing.is_none(), "{i}");
+        }
+    }
+
+    #[test]
+    fn escape_cancels_edit() {
+        let mut s = editing("новый");
+        assert!(s.chat.takes_escape(), "трансляция не выйдет из полного экрана");
+        assert!(!s.frame(Some(Key::Escape)), "Esc поглощено");
+        assert!(s.chat.editing.is_none());
+        s.frames();
+        assert!(s.focused() && !s.chat.takes_escape());
+        assert_eq!(texts(&s.chat)[0], "m5");
+
+        let open: [fn(&mut Chat); 4] = [|c| c.sticker_menu = true, |c| c.emoji_menu = true, |c| c.react_menu = Some(7), |c| c.lightbox = Some(50)];
+        for (i, open) in open.into_iter().enumerate() {
+            let mut s = editing("новый");
+            open(&mut s.chat);
+            s.frame(None);
+            s.frame(Some(Key::Escape));
+            assert!(s.chat.editing.is_some(), "{i}: сначала закрывается открытое поверх");
+        }
+        let mut s = editing("новый");
+        s.window = true;
+        s.frame(Some(Key::Escape));
+        assert!(s.chat.editing.is_some(), "под окном");
+    }
+
+    #[test]
+    fn enter_saves_edit() {
+        let mut s = editing(" новый ");
+        s.chat.drafts.entry(1).or_default().text = "черновик".into();
+        s.frame(Some(Key::Enter));
+        assert!(s.chat.editing.as_ref().unwrap().saving);
+        s.frames();
+        assert!(s.focused(), "дальше можно писать");
+        assert_eq!((s.sent(), s.draft()), (0, "черновик"));
+        edited(&mut s.chat, 5, Ok(version(5, "новый", 10)));
+        assert!(s.chat.editing.is_none());
+        assert_eq!(texts(&s.chat)[0], "новый");
+
+        let mut s = editing(" m5 ");
+        s.frame(Some(Key::Enter));
+        assert!(s.chat.editing.is_none(), "текст прежний — просто закрыть");
+
+        let mut s = editing("новый");
+        s.window = true;
+        s.frame(Some(Key::Enter));
+        assert!(!s.chat.editing.as_ref().unwrap().saving, "под окном");
+    }
+
+    #[test]
+    fn long_edit_is_not_sent() {
+        let mut s = editing(&"я".repeat(limits::MESSAGE_MAX + 1));
+        s.frame(Some(Key::Enter));
+        let e = s.chat.editing.as_ref().unwrap();
+        assert!(!e.saving && e.error.is_some());
+    }
+
+    #[test]
+    fn empty_edit_asks_to_delete() {
+        let mut s = editing(" ");
+        s.frame(Some(Key::Enter));
+        assert_eq!(s.chat.delete_confirm.as_ref().map(|d| d.1), Some(5));
+        assert!(!s.chat.editing.as_ref().unwrap().saving);
+        // передумали — снова в поле правки
+        s.frames();
+        s.frame(Some(Key::Escape));
+        s.frames();
+        assert!(s.chat.delete_confirm.is_none() && s.chat.editing.is_some() && edit_focused(&s));
+
+        let mut s = own_messages();
+        history(&mut s.chat, 0, vec![with_att(5, 50)]);
+        s.chat.start_edit(1, &with_att(5, 50));
+        s.chat.editing.as_mut().unwrap().text.clear();
+        s.frames();
+        s.frame(Some(Key::Enter));
+        assert!(s.chat.delete_confirm.is_none() && s.chat.editing.as_ref().unwrap().saving, "вложение остаётся");
+    }
+
+    #[test]
+    fn failed_edit_keeps_text() {
+        let mut s = editing("новый");
+        s.frame(Some(Key::Enter));
+        edited(&mut s.chat, 5, Err(api_error("network")));
+        let e = s.chat.editing.as_ref().unwrap();
+        assert_eq!((e.text.as_str(), e.saving, e.error.as_deref()), ("новый", false, Some("ошибка")));
+        s.frames();
+        assert!(edit_focused(&s));
+    }
+
+    #[test]
+    fn answer_does_not_touch_other_edit() {
+        let mut s = editing("новый");
+        s.frame(Some(Key::Enter));
+        s.chat.start_edit(1, &msg(8));
+        edited(&mut s.chat, 5, Ok(version(5, "новый", 10)));
+        assert_eq!(s.chat.editing.as_ref().map(|e| e.id), Some(8));
+        assert_eq!(texts(&s.chat)[0], "новый");
+        edited(&mut s.chat, 5, Err(api_error("network")));
+        assert!(s.chat.editing.as_ref().unwrap().error.is_none());
+        assert!(s.chat.notice.is_some(), "об ошибке всё равно сказано");
+    }
+
+    #[test]
+    fn edit_closes_with_message() {
+        let close: [fn(&mut Chat); 4] = [
+            |c| c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 5 }),
+            |c| c.clear_history(1),
+            |c| c.forget_channel(1),
+            |c| c.reset(),
+        ];
+        for (i, close) in close.into_iter().enumerate() {
+            let mut s = editing("новый");
+            close(&mut s.chat);
+            assert!(s.chat.editing.is_none(), "{i}");
+        }
+    }
+
+    /// Строка с правкой рисуется и за экраном: иначе поле потеряет фокус.
+    #[test]
+    fn edited_row_is_always_drawn() {
+        let mut s = tall_feed();
+        s.chat.me_id = 1;
+        let m = s.chat.logs[&1].msgs[2].clone();
+        s.chat.start_edit(1, &m);
+        s.frames();
+        let focused = |s: &OnScreen| s.chat.ctx.memory(|x| x.has_focus(Id::new(("edit", m.id))));
+        assert!(focused(&s));
+        s.chat.logs.get_mut(&1).unwrap().scroll_to_bottom = true;
+        s.frames();
+        assert!(focused(&s));
+    }
+
+    #[test]
+    fn edited_mark_is_shown() {
+        for (text, narrow) in [("текст", false), ("текст 🔥\n\nещё", false), ("", false), ("длинный текст сообщения ".repeat(20).as_str(), true)] {
+            let mut s = own_messages();
+            if narrow {
+                s.size.x = 320.0;
+            }
+            let mark = |s: &OnScreen| s.chat.ctx.read_response(Id::new(("edited", 5i64))).map(|r| r.rect);
+            assert!(mark(&s).is_none());
+            s.chat.on_server(&edit_event(5, text, 10));
+            s.frames();
+            let r = mark(&s).unwrap_or_else(|| panic!("нет пометки: {text}"));
+            assert!(r.left() >= 0.0 && r.right() <= s.size.x, "{r}");
+        }
+    }
+
+    // ------------------------------------------------------------ сверка после обрыва
+
+    /// Канал 1 открыт, в нём `list`; связь восстановилась.
+    fn reconnected(list: Vec<Message>) -> (tokio::runtime::Runtime, Chat) {
+        let (rt, mut c) = server_chat();
+        c.show_channel(1);
+        history(&mut c, 0, list);
+        c.on_server(&ServerEvent::Hello);
+        (rt, c)
+    }
+
+    fn ranges(c: &Chat) -> Option<Vec<(i64, i64)>> {
+        c.refreshes.get(&1).map(|r| r.ranges.clone())
+    }
+
+    fn refreshed(c: &mut Chat, res: ApiResult<Vec<Message>>) {
+        let (generation, req) = (c.generation(1), c.refreshes.get(&1).map_or(0, |r| r.req));
+        c.tx.send(Ev::Refresh { channel: 1, generation, req, res }).unwrap();
+        assert!(c.next_event().is_none());
+    }
+
+    fn like(users: &[i64]) -> Vec<proto::Reaction> {
+        vec![proto::Reaction { name: "+1".into(), users: users.to_vec() }]
+    }
+
+    #[test]
+    fn refresh_applies_missed_changes() {
+        let (_rt, mut c) = reconnected(vec![msg(4), msg(5), msg(6), reply(7, 5), reply(8, 6)]);
+        assert_eq!(ranges(&c), Some(vec![(4, 8)]));
+        c.on_server(&ServerEvent::MessageCreated { message: msg(9) });
+        let quote = ReplyQuote::Message { author: msg(5).author, kind: QuoteKind::Text, text: "новый".into(), edited_at: Some(10) };
+        let page = vec![
+            msg(3),
+            Message { reactions: like(&[2]), ..msg(4) },
+            version(5, "новый", 10),
+            Message { quote: Some(quote), ..reply(7, 5) },
+            Message { quote: Some(ReplyQuote::Deleted), ..reply(8, 6) },
+        ];
+        refreshed(&mut c, Ok(page));
+        assert_eq!(ids(&c), [4, 5, 7, 8, 9], "6 удалено, 3 не добавлено, новое 9 осталось");
+        assert_eq!(c.logs[&1].msgs[0].reactions, like(&[2]));
+        assert_eq!(texts(&c)[1..3], ["новый", "> Text новый"]);
+        assert_eq!(c.logs[&1].msgs[3].quote, Some(ReplyQuote::Deleted));
+        assert!(ranges(&c).is_none() && c.stale.is_empty(), "сверка закончена");
+    }
+
+    #[test]
+    fn refresh_goes_page_by_page() {
+        let (_rt, mut c) = reconnected(msgs(1000..1080));
+        refreshed(&mut c, Ok(msgs((1029..1080).filter(|id| *id != 1050))));
+        assert_eq!(ranges(&c), Some(vec![(1000, 1028)]));
+        assert!(!ids(&c).contains(&1050));
+        assert_eq!(ids(&c).len(), 79, "более старое ещё не сверено");
+        refreshed(&mut c, Ok(msgs((979..1029).filter(|id| *id != 1000))));
+        assert_eq!(ids(&c).first(), Some(&1001));
+        assert!(ranges(&c).is_none());
+    }
+
+    #[test]
+    fn refresh_keeps_newer_changes() {
+        let (_rt, mut c) = reconnected(vec![msg(4), msg(5), msg(6), msg(7)]);
+        c.on_server(&ServerEvent::ReactionsChanged { channel_id: 1, message_id: 4, reactions: like(&[3]) });
+        c.react(1, 5, "+1".into(), true);
+        c.on_server(&edit_event(6, "новый", 10));
+        c.on_server(&ServerEvent::MessageDeleted { channel_id: 1, message_id: 7 });
+        refreshed(&mut c, Ok(vec![msg(4), msg(5), msg(6), msg(7)]));
+        assert_eq!(ids(&c), [4, 5, 6]);
+        assert_eq!(c.logs[&1].msgs[0].reactions, like(&[3]));
+        assert_eq!(c.logs[&1].msgs[1].reactions, like(&[9]));
+        assert_eq!(texts(&c)[2], "новый");
+    }
+
+    /// Без READ_HISTORY сервер отдаёт пустую страницу: это не значит, что всё удалено.
+    #[test]
+    fn empty_refresh_page_is_not_deletion() {
+        let (_rt, mut c) = reconnected(vec![msg(4), msg(5)]);
+        c.start_reply(1, &msg(5));
+        refreshed(&mut c, Ok(vec![]));
+        assert!(!target(&c, 1).unwrap().2, "цель ответа не помечена удалённой");
+        assert!(!c.logs[&1].loaded && c.logs[&1].loading && !c.known.contains_key(&1), "лента загружается заново");
+        assert!(ranges(&c).is_none());
+        let generation = c.generation(1);
+        history(&mut c, generation, vec![msg(4), msg(5)]);
+        assert_eq!(ids(&c), [4, 5]);
+    }
+
+    #[test]
+    fn hidden_channel_is_refreshed_when_shown() {
+        let (_rt, mut c) = server_chat();
+        c.show_channel(1);
+        history(&mut c, 0, vec![msg(5)]);
+        c.show_channel(2);
+        c.on_server(&ServerEvent::Resync);
+        assert!(ranges(&c).is_none() && c.stale.contains(&1));
+        c.show_channel(1);
+        assert_eq!(ranges(&c), Some(vec![(5, 5)]));
+        // сбой: сама не повторяется, но канал остаётся несверенным
+        refreshed(&mut c, Err(api_error("network")));
+        c.show_channel(1);
+        assert!(ranges(&c).is_none());
+        c.show_channel(2);
+        c.show_channel(1);
+        assert!(ranges(&c).is_some());
+        c.clear_history(1);
+        assert!(ranges(&c).is_none() && !c.stale.contains(&1), "сверять больше нечего");
+    }
+
+    #[test]
+    fn only_last_refresh_counts() {
+        let (_rt, mut c) = reconnected(vec![msg(4), msg(5)]);
+        let old = c.refreshes[&1].req;
+        c.on_server(&ServerEvent::Hello);
+        c.tx.send(Ev::Refresh { channel: 1, generation: 0, req: old, res: Ok(vec![msg(4)]) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert_eq!(ids(&c), [4, 5]);
+        refreshed(&mut c, Ok(vec![msg(4)]));
+        assert_eq!(ids(&c), [4]);
+    }
+
+    /// Лента внизу и после сверки следует за новыми сообщениями.
+    #[test]
+    fn refresh_keeps_feed_at_bottom() {
+        for catch_up in [true, false] {
+            let mut s = tall_feed();
+            s.chat.on_server(&ServerEvent::Hello);
+            let mut page: Vec<Message> = (1150..1200).map(tall).collect();
+            page[0].reactions = like(&[2]);
+            page[49].reactions = like(&[2]);
+            refreshed(&mut s.chat, Ok(page));
+            if catch_up {
+                let sync = s.chat.logs[&1].sync;
+                let res = Ok((1200..1210).map(tall).collect());
+                s.chat.tx.send(Ev::History { channel: 1, generation: 0, mode: Mode::After(sync), res }).unwrap();
+                assert!(s.chat.next_event().is_none());
+            }
+            s.frames();
+            s.chat.on_server(&ServerEvent::MessageCreated { message: tall(1300) });
+            s.frames();
+            let st = egui::scroll_area::State::load(&s.chat.ctx, s.chat.feed_id.unwrap()).unwrap();
+            let low = s.chat.logs[&1].last_content_h - st.offset.y;
+            assert!(low <= s.size.y, "до низа ленты далеко ({catch_up}): {low}");
+            assert!(s.chat.logs[&1].place.is_none());
+        }
+    }
+
+    /// Лента начата заново (новое поколение) — сверка не теряется.
+    #[test]
+    fn refresh_survives_restart_of_log() {
+        let (_rt, mut c) = windowed();
+        c.on_server(&ServerEvent::Hello);
+        let old = c.refreshes[&1].req;
+        c.restart_log(1, 1040);
+        assert!(c.next_event().is_none());
+        assert_ne!(c.refreshes[&1].req, old);
+        assert!(ranges(&c).unwrap().contains(&(475, 525)), "окно сверяется");
+        // канал не открыт — сверится при открытии
+        c.shown = Some(2);
+        c.restart_log(1, 1045);
+        assert!(c.next_event().is_none());
+        assert!(ranges(&c).is_none() && c.stale.contains(&1));
+    }
+
+    /// После сверки в ленте почти ничего не осталось — более старое всё равно загружается.
+    #[test]
+    fn short_or_empty_feed_loads_older() {
+        let shown = |list: Vec<Message>| {
+            let mut s = OnScreen::new("", false);
+            history(&mut s.chat, 0, msgs(1000..1050));
+            s.frames();
+            s.chat.on_server(&ServerEvent::Hello);
+            refreshed(&mut s.chat, Ok(list));
+            let log = s.chat.logs.get_mut(&1).unwrap();
+            assert!(!log.reached_start);
+            (log.loading, log.solid, log.scroll_to_bottom) = (false, None, false);
+            s.frames();
+            s.frames();
+            s
+        };
+        let s = shown(msgs((951..1000).chain([1049])));
+        assert_eq!(ids(&s.chat), [1049]);
+        assert!(s.chat.logs[&1].loading_older);
+        let s = shown(msgs(950..1000));
+        assert!(ids(&s.chat).is_empty() && s.chat.logs[&1].loading);
+    }
+
+    #[test]
+    fn empty_refresh_page_keeps_edit() {
+        let (_rt, mut c) = reconnected(msgs(1000..1080));
+        c.start_edit(1, &msg(1060));
+        c.editing.as_mut().unwrap().text = "другой".into();
+        c.start_edit(1, &msg(1070));
+        c.editing.as_mut().unwrap().text = "новый".into();
+        refreshed(&mut c, Ok(msgs(1030..1080)));
+        refreshed(&mut c, Ok(vec![]));
+        assert!(!c.logs[&1].loaded, "загружается заново");
+        assert_eq!(edit_text(&c), Some((1070, "новый", false)));
+        assert!(c.parked.contains_key(&1060));
+    }
+
+    /// Страница, запрошенная до переподключения, могла устареть.
+    #[test]
+    fn page_from_old_connection_is_refreshed() {
+        let (_rt, mut c) = reconnected(msgs(1000..1050));
+        let conn = c.conn;
+        refreshed(&mut c, Ok(msgs(1000..1050)));
+        assert!(ranges(&c).is_none());
+        c.tx.send(Ev::PageDone { channel: 1, conn }).unwrap();
+        assert!(c.next_event().is_none() && ranges(&c).is_none(), "запрошена уже после");
+        c.tx.send(Ev::PageDone { channel: 1, conn: conn.wrapping_sub(1) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert!(ranges(&c).is_some());
+        c.shown = Some(2);
+        c.refreshes.clear();
+        c.tx.send(Ev::PageDone { channel: 1, conn: conn.wrapping_sub(1) }).unwrap();
+        assert!(c.next_event().is_none());
+        assert!(ranges(&c).is_none() && c.stale.contains(&1));
+    }
+
+    /// Каждый запрос страницы сообщает, при каком подключении он отправлен (запрос сюда не доходит и сразу падает).
+    #[test]
+    fn page_requests_report_connection() {
+        let (rt, mut c) = server_chat();
+        c.conn = 7;
+        c.fetch(1, Mode::Latest);
+        let got = rt.block_on(async {
+            for _ in 0..500 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let got: Vec<Ev> = c.rx.try_iter().collect();
+                if !got.is_empty() {
+                    return got;
+                }
+            }
+            Vec::new()
+        });
+        assert!(matches!(got[..], [Ev::History { .. }, Ev::PageDone { channel: 1, conn: 7 }]), "{}", got.len());
+    }
+
+    #[test]
+    fn merge_keeps_newer_quote() {
+        let quote = |text: &str, at| Some(ReplyQuote::Message { author: msg(5).author, kind: QuoteKind::Text, text: text.into(), edited_at: at });
+        let with = |quote| Message { quote, ..reply(7, 5) };
+        let cases = [
+            (quote("новый", Some(10)), quote("старый", None), quote("новый", Some(10))),
+            (quote("старый", None), quote("новый", Some(10)), quote("новый", Some(10))),
+            (Some(ReplyQuote::Deleted), quote("старый", Some(10)), Some(ReplyQuote::Deleted)),
+            (quote("старый", None), None, None),
+            (None, quote("текст", None), quote("текст", None)),
+        ];
+        for (old, new, want) in cases {
+            let mut list = vec![with(old)];
+            merge(&mut list, vec![with(new)]);
+            assert_eq!(list[0].quote, want);
+        }
+    }
+
+    #[test]
+    fn refresh_covers_window() {
+        let (_rt, mut c) = windowed();
+        c.shown = Some(1);
+        let win = win_ids(&c).unwrap();
+        let (first, last) = (win[0], win[win.len() - 1]);
+        c.on_server(&ServerEvent::Hello);
+        assert!(ranges(&c).unwrap().contains(&(first, last)));
+        while ranges(&c).is_some_and(|r| r.last() != Some(&(first, last))) {
+            let (low, high) = *ranges(&c).unwrap().last().unwrap();
+            refreshed(&mut c, Ok(msgs(low.max(high - 49)..high + 1)));
+        }
+        refreshed(&mut c, Ok(msgs((last - 49..last + 1).filter(|id| *id != last - 1).chain([first - 1]).collect::<std::collections::BTreeSet<_>>())));
+        assert!(!win_ids(&c).unwrap().contains(&(last - 1)));
     }
 
     /// Чат сервера на экране с целью ответа (сообщение 5).

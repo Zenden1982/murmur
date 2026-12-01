@@ -95,11 +95,17 @@ fn hint(e: &str) -> String {
 
 /// Текст с цветными эмодзи, с переносом. Без эмодзи — обычная подпись.
 pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32, selectable: bool) -> Response {
+    label_then(ui, text, font, color, selectable, None::<fn(&mut Ui)>)
+}
+
+/// То же, а сразу за последним словом — `after` (пометка «(изменено)»).
+pub fn label_then(ui: &mut Ui, text: &str, font: FontId, color: Color32, selectable: bool, after: Option<impl FnOnce(&mut Ui)>) -> Response {
     let segs = segments(text);
-    if !segs.iter().any(|s| matches!(s, Seg::Emoji(_))) {
+    if after.is_none() && !segs.iter().any(|s| matches!(s, Seg::Emoji(_))) {
         return ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap().selectable(selectable));
     }
-    let size = if jumbo_segs(&segs) { (font.size * 2.2).round() } else { (font.size * 1.25).round() };
+    let has_emoji = segs.iter().any(|s| matches!(s, Seg::Emoji(_)));
+    let size = if !has_emoji { 0.0 } else if jumbo_segs(&segs) { (font.size * 2.2).round() } else { (font.size * 1.25).round() };
     // высота строки по тексту/смайлу, а не по interact_size (34 px): иначе над сообщением со смайлом большой зазор;
     // выставлять надо до horizontal_wrapped — он берёт минимальную высоту строки в момент вызова
     let prev_h = ui.spacing().interact_size.y;
@@ -132,6 +138,9 @@ pub fn label(ui: &mut Ui, text: &str, font: FontId, color: Color32, selectable: 
                     }
                 }
             }
+        }
+        if let Some(after) = after {
+            after(ui);
         }
     })
     .response;

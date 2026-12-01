@@ -908,7 +908,7 @@ pub struct Message {
     pub author: Author,
     pub content: String,
     pub created_at: i64,
-    /// Задел на правку (чат, вариант B): когда сообщение правили.
+    /// Когда сообщение правили. С каждой правкой строго растёт: по нему видно, какой текст новее.
     #[serde(default)]
     pub edited_at: Option<i64>,
     /// id сообщения, на которое отвечают (см. `quote`).
@@ -940,6 +940,9 @@ pub enum ReplyQuote {
         /// Начало текста одной строкой (до `limits::QUOTE_MAX` символов); только у `QuoteKind::Text`.
         #[serde(default)]
         text: String,
+        /// Когда правили исходное сообщение (как `Message::edited_at`): какая из двух цитат новее.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_at: Option<i64>,
     },
     /// Исходное сообщение удалено.
     Deleted,
@@ -952,6 +955,17 @@ pub enum QuoteKind {
     /// Текста нет, только вложения.
     Attachment,
     Sticker,
+}
+
+/// Цитата текста сообщения (не стикера): одной строкой, до `limits::QUOTE_MAX` символов. Текста нет — значит, вложения:
+/// сообщений без текста, стикера и вложений не бывает.
+pub fn quote_text(content: &str) -> (QuoteKind, String) {
+    let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = match line.char_indices().nth(limits::QUOTE_MAX) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    };
+    (if text.is_empty() { QuoteKind::Attachment } else { QuoteKind::Text }, text)
 }
 
 /// Реакция на сообщение: имя (из `REACTIONS` или сам Unicode-эмодзи, см. `reaction_valid`) и кто поставил.
@@ -1038,6 +1052,12 @@ pub struct SendMessageRequest {
     pub reply_ping: bool,
 }
 
+/// `PATCH /messages/{id}` — новый текст своего сообщения.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditMessageRequest {
+    pub content: String,
+}
+
 /// Событие потока `GET /events` (SSE, поле `data` — этот JSON). Незнакомые `type` клиент пропускает.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1049,6 +1069,8 @@ pub enum ServerEvent {
     MessageCreated { message: Message },
     /// Сообщение удалено (автором или модератором) — убрать из ленты.
     MessageDeleted { channel_id: i64, message_id: i64 },
+    /// Автор изменил текст сообщения. Приходит только тем, кому этот текст доступен (старый клиент пропускает).
+    MessageEdited { channel_id: i64, message_id: i64, content: String, edited_at: i64 },
     /// Изменились реакции на сообщение — весь список заново.
     ReactionsChanged { channel_id: i64, message_id: i64, reactions: Vec<Reaction> },
     /// Сервер появился у меня (создал, вступил) или изменился.
@@ -1205,6 +1227,31 @@ pub struct ErrorBody {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quote_text_rules() {
+        use super::{QuoteKind, quote_text};
+        let text = |s: &str| {
+            let (kind, text) = quote_text(s);
+            assert_eq!(kind, QuoteKind::Text);
+            text
+        };
+        assert_eq!(text(" а\n\n б "), "а б");
+        assert_eq!(text(&"я".repeat(200)), "я".repeat(200));
+        assert_eq!(text(&"я".repeat(201)), format!("{}…", "я".repeat(200)));
+        // эмодзи из нескольких символов на границе: не больше 200 символов и «…»
+        let family = text(&"👨‍👩‍👧".repeat(300));
+        assert!(family.chars().count() <= 201 && family.ends_with('…'));
+        assert_eq!(quote_text(" \n "), (QuoteKind::Attachment, String::new()));
+    }
+
+    /// Сервер 0.7.0 время правки в цитате не присылает.
+    #[test]
+    fn quote_without_version_parses() {
+        let q: super::ReplyQuote = serde_json::from_str(r#"{"state":"message","author":{"id":1,"name":"a"},"kind":"text","text":"т"}"#).unwrap();
+        assert!(matches!(q, super::ReplyQuote::Message { edited_at: None, .. }));
+        assert!(!serde_json::to_string(&q).unwrap().contains("edited_at"));
+    }
+
     #[test]
     fn user_and_profile_without_banner_parse() {
         let u: super::User = serde_json::from_str(r#"{"id":1,"name":"a","is_admin":false}"#).unwrap();
@@ -1583,7 +1630,7 @@ mod tests {
             MessageCreated { message: OldMessage },
         }
         let author = Author { id: 3, name: "a".into(), display_name: None, avatar: None };
-        for quote in [Some(ReplyQuote::Message { author: author.clone(), kind: QuoteKind::Text, text: "т".into() }), Some(ReplyQuote::Deleted), None] {
+        for quote in [Some(ReplyQuote::Message { author: author.clone(), kind: QuoteKind::Text, text: "т".into(), edited_at: None }), Some(ReplyQuote::Deleted), None] {
             let message = Message {
                 id: 7,
                 channel_id: 2,

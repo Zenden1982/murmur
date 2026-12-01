@@ -434,6 +434,11 @@ impl Api {
         self.call::<(), _>(Method::DELETE, &format!("/messages/{message_id}"), None).await
     }
 
+    /// Изменить текст своего сообщения.
+    pub async fn edit_message(&self, message_id: i64, content: String) -> ApiResult<proto::Message> {
+        self.call(Method::PATCH, &format!("/messages/{message_id}"), Some(&proto::EditMessageRequest { content })).await
+    }
+
     pub async fn react(&self, message_id: i64, name: &str, on: bool) -> ApiResult<()> {
         let m = if on { Method::PUT } else { Method::DELETE };
         self.call::<(), _>(m, &format!("/messages/{message_id}/reactions/{}", path_segment(name)), None).await

@@ -57,7 +57,7 @@ async fn count(s: &S) -> i64 {
 
 fn quoted(m: &Message) -> (i64, QuoteKind, &str) {
     match &m.quote {
-        Some(ReplyQuote::Message { author, kind, text }) => (author.id, *kind, text.as_str()),
+        Some(ReplyQuote::Message { author, kind, text, .. }) => (author.id, *kind, text.as_str()),
         q => panic!("нет цитаты: {q:?}"),
     }
 }

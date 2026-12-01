@@ -467,11 +467,9 @@ pub async fn publish_message(state: &AppState, message: Message, ping: Option<i6
     let Some(access) = channel_access(state, channel_id).await else { return };
     let reads = |uid: &i64| perm::has(access.perms(*uid, Object::Channel(channel_id)), perm::READ_HISTORY);
     let viewers = access.viewers(channel_id);
-    if !message.attachments.is_empty() {
-        // Пара запоминается до отправки: получив событие, человек сразу может запросить вложение.
-        for &uid in viewers.iter().filter(|uid| state.inner.online.is_online(**uid) && !reads(uid)) {
-            state.inner.live_grants.add(uid, channel_id, message.id, now());
-        }
+    // Пара запоминается до отправки: получив событие, человек сразу может запросить вложение. Она же нужна правкам.
+    for &uid in viewers.iter().filter(|uid| state.inner.online.is_online(**uid) && !reads(uid)) {
+        state.inner.live_grants.add(uid, channel_id, message.id, now());
     }
     if message.reply_to.is_none() {
         return publish(state, Audience::Users(viewers), ServerEvent::MessageCreated { message });
@@ -486,6 +484,20 @@ pub async fn publish_message(state: &AppState, message: Message, ping: Option<i6
             }
         }
     }
+}
+
+/// То же для правки. Новый текст получают те, кто видит канал и может прочитать это сообщение: с READ_HISTORY, автор
+/// и те, кому оно пришло вживую. Иначе правка открыла бы старое сообщение тому, от кого история закрыта.
+pub async fn publish_edit(state: &AppState, channel_id: i64, message_id: i64, author: Option<i64>, event: ServerEvent) {
+    let Some(access) = channel_access(state, channel_id).await else { return };
+    let at = now();
+    let mut users = access.viewers(channel_id);
+    users.retain(|uid| {
+        Some(*uid) == author
+            || perm::has(access.perms(*uid, Object::Channel(channel_id)), perm::READ_HISTORY)
+            || state.inner.live_grants.allows(*uid, message_id, at)
+    });
+    publish(state, Audience::Users(users), event);
 }
 
 /// Отправить нынешний состав голосового канала тем, кто его видит. Под той же блокировкой, что и `changed`:

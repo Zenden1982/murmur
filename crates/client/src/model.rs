@@ -54,6 +54,7 @@ pub fn accept_event(model: &Model, e: &ServerEvent) -> bool {
     match e {
         ServerEvent::MessageCreated { message } => accept_message(model, message),
         ServerEvent::MessageDeleted { channel_id, .. }
+        | ServerEvent::MessageEdited { channel_id, .. }
         | ServerEvent::ReactionsChanged { channel_id, .. }
         | ServerEvent::Summon { channel_id, .. } => !model.is_gone(*channel_id),
         _ => true,
@@ -360,6 +361,7 @@ impl Model {
             }
             ServerEvent::MessageCreated { .. }
             | ServerEvent::MessageDeleted { .. }
+            | ServerEvent::MessageEdited { .. }
             | ServerEvent::ReactionsChanged { .. }
             | ServerEvent::Hello
             | ServerEvent::Resync
@@ -905,6 +907,7 @@ mod tests {
         let gone = [
             ServerEvent::MessageCreated { message: msg(2, 5) },
             ServerEvent::MessageDeleted { channel_id: 5, message_id: 1 },
+            ServerEvent::MessageEdited { channel_id: 5, message_id: 1, content: "x".into(), edited_at: 1 },
             ServerEvent::ReactionsChanged { channel_id: 5, message_id: 1, reactions: vec![] },
             ServerEvent::Summon { from: user(2, "a"), channel_id: 5, server_id: 1 },
         ];

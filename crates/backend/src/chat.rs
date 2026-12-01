@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use proto::{Attachment, Author, Message, QuoteKind, Reaction, ReplyQuote, SendMessageRequest, ServerEvent, limits};
+use proto::{EditMessageRequest, Attachment, Author, Message, QuoteKind, Reaction, ReplyQuote, SendMessageRequest, ServerEvent, limits};
 use serde::Deserialize;
 
 use crate::{
@@ -92,6 +92,8 @@ pub(crate) struct ChatTarget {
     pub member: Option<perm::MemberCtx>,
     /// Новое сообщение — ответ: кого уведомить (автора исходного).
     ping: Option<i64>,
+    /// Чьё сообщение правят: автору правка приходит и без READ_HISTORY.
+    author: Option<i64>,
 }
 
 impl ChatTarget {
@@ -125,6 +127,9 @@ impl ChatTarget {
         match (self.audience, event) {
             (Some(audience), event) => publish(state, audience, event),
             (None, ServerEvent::MessageCreated { message }) => access::publish_message(state, message, self.ping).await,
+            (None, event @ ServerEvent::MessageEdited { message_id, .. }) => {
+                access::publish_edit(state, channel_id, message_id, self.author, event).await;
+            }
             (None, event) => access::publish_channel(state, channel_id, event).await,
         }
         Ok(())
@@ -141,13 +146,13 @@ pub(crate) async fn chat_target(state: &AppState, id: i64, user_id: i64) -> AppR
         .ok_or(AppError::NotFound)?;
     if ch.server_id.is_none() {
         let (other, opened_by) = crate::dm::dm_member(db, id, user_id).await?.ok_or(AppError::NotFound)?;
-        return Ok(ChatTarget { audience: Some(Audience::Users(vec![user_id, other])), dm: Some((other, opened_by)), member: None, ping: None });
+        return Ok(ChatTarget { audience: Some(Audience::Users(vec![user_id, other])), dm: Some((other, opened_by)), member: None, ping: None, author: None });
     }
     let (m, ch) = perm::channel_member(db, id, user_id).await?;
     if ch.kind != "text" {
         return Err(AppError::BadRequest("это не текстовый канал".into()));
     }
-    Ok(ChatTarget { audience: None, dm: None, member: Some(m), ping: None })
+    Ok(ChatTarget { audience: None, dm: None, member: Some(m), ping: None, author: None })
 }
 
 /// Реакции на сообщения (одним запросом): message_id → реакции в порядке первой постановки.
@@ -173,15 +178,6 @@ async fn load_reactions(db: &sqlx::SqlitePool, ids: &[i64]) -> AppResult<HashMap
     Ok(out)
 }
 
-/// Начало текста для цитаты: одной строкой, до `QUOTE_MAX` символов.
-fn excerpt(content: &str) -> String {
-    let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(limits::QUOTE_MAX) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
-    }
-}
-
 #[derive(sqlx::FromRow)]
 struct QuoteRow {
     id: i64,
@@ -191,6 +187,7 @@ struct QuoteRow {
     avatar_key: Option<String>,
     content: String,
     sticker: Option<String>,
+    edited_at: Option<i64>,
 }
 
 /// Цитаты исходных сообщений (одним запросом): id исходного → цитата. Удалённых и чужого канала здесь нет.
@@ -198,7 +195,7 @@ async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<Ha
     let ids: HashSet<i64> = rows.iter().filter_map(|r| r.reply_to).collect();
     let (Some(first), false) = (rows.first(), ids.is_empty()) else { return Ok(HashMap::new()) };
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT m.id, m.author_id, u.name, u.display_name, u.avatar_key, m.content, m.sticker
+        "SELECT m.id, m.author_id, u.name, u.display_name, u.avatar_key, m.content, m.sticker, m.edited_at
          FROM messages m JOIN users u ON u.id = m.author_id
          WHERE m.deleted_at IS NULL AND m.channel_id = ",
     );
@@ -215,14 +212,10 @@ async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<Ha
             let (kind, text) = if q.sticker.is_some() {
                 (QuoteKind::Sticker, String::new())
             } else {
-                match excerpt(&q.content) {
-                    // сообщений без текста, стикера и вложений не бывает
-                    t if t.is_empty() => (QuoteKind::Attachment, t),
-                    t => (QuoteKind::Text, t),
-                }
+                proto::quote_text(&q.content)
             };
             let author = Author { id: q.author_id, name: q.name, display_name: q.display_name, avatar: q.avatar_key };
-            (q.id, ReplyQuote::Message { author, kind, text })
+            (q.id, ReplyQuote::Message { author, kind, text, edited_at: q.edited_at })
         })
         .collect())
 }
@@ -881,6 +874,90 @@ pub async fn delete_message(State(state): State<AppState>, user: AuthUser, Path(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PATCH /messages/{id}` — изменить текст своего сообщения (чужое — никому, стикер нельзя). Права — как для отправки:
+/// тот, кому запретили писать, не может переписывать старое. Вложения, ответ и реакции не меняются, уведомлений нет.
+pub async fn edit_message(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(mid): Path<i64>,
+    ApiJson(req): ApiJson<EditMessageRequest>,
+) -> AppResult<Json<Message>> {
+    let db = &state.inner.db;
+    let (channel_id, author_id, sticker): (i64, i64, Option<String>) =
+        sqlx::query_as("SELECT channel_id, author_id, sticker FROM messages WHERE id = ? AND deleted_at IS NULL")
+            .bind(mid)
+            .fetch_optional(db)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    let target = chat_target(&state, channel_id, user.id).await?;
+    if author_id != user.id {
+        return Err(AppError::Forbidden);
+    }
+    if let Some((other, opened_by)) = target.dm
+        && !crate::dm::can_write(db, user.id, other, Some(opened_by)).await?
+    {
+        return Err(crate::dm::not_allowed());
+    }
+    state.inner.chat_limiter.check(user.id).map_err(|retry_after_secs| AppError::RateLimited { retry_after_secs })?;
+    target.require(proto::perm::SEND_MESSAGES)?;
+    if sticker.is_some() {
+        return Err(AppError::Validation("стикер изменить нельзя".into()));
+    }
+    let content = req.content.trim();
+    if content.chars().count() > limits::MESSAGE_MAX {
+        return Err(AppError::Validation(format!("сообщение длиннее {} символов", limits::MESSAGE_MAX)));
+    }
+    if content.is_empty() {
+        let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE message_id = ?").bind(mid).fetch_one(db).await?;
+        if files == 0 {
+            return Err(AppError::Validation("пустое сообщение".into()));
+        }
+    }
+    // Запись и рассылка — в отдельной задаче: если автор отключится (тогда axum бросает обработчик), правка всё равно
+    // придёт остальным. Повтор того же текста — не правка и события уже не отправил бы.
+    let content = content.to_string();
+    let task = tokio::spawn(async move { save_edit(&state, target, user.id, channel_id, mid, &content).await });
+    Ok(Json(task.await??))
+}
+
+/// Записать новый текст и разослать его; возвращает сообщение, каким его видит автор.
+async fn save_edit(state: &AppState, mut target: ChatTarget, user_id: i64, channel_id: i64, mid: i64, content: &str) -> AppResult<Message> {
+    let db = &state.inner.db;
+    // Тот же текст — не правка. Время строго растёт, даже если правок в секунду несколько: клиенты сравнивают по нему.
+    let changed = sqlx::query(
+        "UPDATE messages SET content = ?1, edited_at = MAX(?2, COALESCE(edited_at, 0) + 1)
+         WHERE id = ?3 AND deleted_at IS NULL AND content <> ?1",
+    )
+    .bind(content)
+    .bind(now())
+    .bind(mid)
+    .execute(db)
+    .await?
+    .rows_affected();
+    let history = target.require(proto::perm::READ_HISTORY).is_ok();
+    // сбой чтения рассылке не мешает
+    let msg = load_message(state, channel_id, mid).await;
+    if changed > 0 {
+        target.author = Some(user_id);
+        let event = async {
+            let row: Option<(String, Option<i64>)> =
+                sqlx::query_as("SELECT content, edited_at FROM messages WHERE id = ? AND deleted_at IS NULL")
+                    .bind(mid)
+                    .fetch_optional(db)
+                    .await?;
+            Ok(row.and_then(|(content, at)| Some(ServerEvent::MessageEdited { channel_id, message_id: mid, content, edited_at: at? })))
+        };
+        // Правка уже записана: сбой рассылки (он в логе, участники получили Resync) запрос не проваливает.
+        let _ = target.publish(state, channel_id, event).await;
+    }
+    // удалили тем временем — NotFound
+    let mut msg = msg?;
+    if !history {
+        msg.quote = None;
+    }
+    Ok(msg)
+}
+
 /// Удалить с диска файлы по ключам (после удаления строк из БД).
 pub async fn remove_files(state: &AppState, keys: &[String]) {
     for k in keys {
@@ -921,7 +998,7 @@ pub fn spawn_janitor(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_disposition, excerpt, file_name, sniff_image};
+    use super::{content_disposition, file_name, sniff_image};
 
     #[test]
     fn file_names() {
@@ -931,16 +1008,6 @@ mod tests {
         assert_eq!(file_name(""), "file");
         assert_eq!(file_name(".."), "file");
         assert_eq!(file_name(&"я".repeat(500)).chars().count(), proto::limits::FILE_NAME_MAX);
-    }
-
-    #[test]
-    fn excerpt_rules() {
-        assert_eq!(excerpt(" а\n\n б "), "а б");
-        assert_eq!(excerpt(&"я".repeat(200)), "я".repeat(200));
-        assert_eq!(excerpt(&"я".repeat(201)), format!("{}…", "я".repeat(200)));
-        // эмодзи из нескольких символов на границе: не больше 200 символов и «…»
-        let family = excerpt(&"👨‍👩‍👧".repeat(300));
-        assert!(family.chars().count() <= 201 && family.ends_with('…'));
     }
 
     #[test]
