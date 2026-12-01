@@ -19,6 +19,8 @@ pub enum AppError {
     /// Голосовой канал заполнен (лимит).
     ChannelFull,
     NameTaken,
+    /// Исходного сообщения для ответа нет (удалено, в другом канале или не было).
+    ReplyGone,
     /// Старый клиент вызвал устаревший запрос (например, одна роль вместо списка ролей).
     UpdateRequired,
     Validation(String),
@@ -77,6 +79,7 @@ impl IntoResponse for AppError {
                 "name_taken",
                 "это имя уже занято".into(),
             ),
+            AppError::ReplyGone => (StatusCode::CONFLICT, "reply_gone", "исходное сообщение удалено".into()),
             AppError::UpdateRequired => (StatusCode::CONFLICT, "update_required", "Обновите Murmur".into()),
             AppError::Validation(m) => (StatusCode::UNPROCESSABLE_ENTITY, "validation", m.clone()),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),

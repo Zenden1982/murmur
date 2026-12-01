@@ -102,6 +102,8 @@ mod tests {
             created_at: 0,
             edited_at: None,
             reply_to: None,
+            quote: None,
+            reply_ping: false,
             attachments: Vec::new(),
             reactions: Vec::new(),
             sticker: None,

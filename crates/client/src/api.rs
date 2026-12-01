@@ -271,6 +271,12 @@ impl Api {
         self.call::<(), _>(Method::GET, &path, None).await
     }
 
+    /// Сообщение `id` и до `HISTORY_PAGE / 2` сообщений с каждой стороны. Его нет — 404.
+    pub async fn messages_around(&self, channel_id: i64, id: i64) -> ApiResult<Vec<Message>> {
+        let path = format!("/channels/{channel_id}/messages?limit={}&around={id}", proto::limits::HISTORY_PAGE);
+        self.call::<(), _>(Method::GET, &path, None).await
+    }
+
     pub async fn send_message(&self, channel_id: i64, req: &SendMessageRequest) -> ApiResult<Message> {
         self.call(Method::POST, &format!("/channels/{channel_id}/messages"), Some(req)).await
     }

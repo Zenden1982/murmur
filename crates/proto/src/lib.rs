@@ -21,6 +21,8 @@ pub mod limits {
     pub const INVITE_USES_MAX: u32 = 100;
     /// Текст сообщения, символов.
     pub const MESSAGE_MAX: usize = 4000;
+    /// Символов исходного сообщения в цитате (дальше — «…»).
+    pub const QUOTE_MAX: usize = 200;
     /// Вложений в одном сообщении.
     pub const ATTACHMENTS_MAX: usize = 4;
     /// Размер одной картинки, байт.
@@ -909,7 +911,7 @@ pub struct Message {
     /// Задел на правку (чат, вариант B): когда сообщение правили.
     #[serde(default)]
     pub edited_at: Option<i64>,
-    /// Задел на ответы (вариант B): id сообщения, на которое отвечают.
+    /// id сообщения, на которое отвечают (см. `quote`).
     #[serde(default)]
     pub reply_to: Option<i64>,
     #[serde(default)]
@@ -920,6 +922,36 @@ pub struct Message {
     /// Стикер (id из `STICKERS`); `content` тогда — подпись для старых клиентов.
     #[serde(default)]
     pub sticker: Option<String>,
+    /// Цитата сообщения `reply_to`. `reply_to` есть, а цитаты нет — исходное сообщение этому человеку недоступно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<ReplyQuote>,
+    /// Личный признак события `message_created`: это ответ мне, уведомить. В истории и ответах на запросы — false.
+    #[serde(default)]
+    pub reply_ping: bool,
+}
+
+/// Исходное сообщение в ответе. Сервер каждый раз собирает её заново, копия не хранится.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReplyQuote {
+    Message {
+        author: Author,
+        kind: QuoteKind,
+        /// Начало текста одной строкой (до `limits::QUOTE_MAX` символов); только у `QuoteKind::Text`.
+        #[serde(default)]
+        text: String,
+    },
+    /// Исходное сообщение удалено.
+    Deleted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteKind {
+    Text,
+    /// Текста нет, только вложения.
+    Attachment,
+    Sticker,
 }
 
 /// Реакция на сообщение: имя (из `REACTIONS` или сам Unicode-эмодзи, см. `reaction_valid`) и кто поставил.
@@ -998,6 +1030,12 @@ pub struct SendMessageRequest {
     /// Стикер из `STICKERS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker: Option<String>,
+    /// Ответ на сообщение этого же канала. Его уже нет — ошибка `reply_gone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<i64>,
+    /// Уведомить автора исходного сообщения (только в каналах сервера).
+    #[serde(default)]
+    pub reply_ping: bool,
 }
 
 /// Событие потока `GET /events` (SSE, поле `data` — этот JSON). Незнакомые `type` клиент пропускает.
@@ -1516,6 +1554,63 @@ mod tests {
         let v = serde_json::to_value(&clear).unwrap();
         assert_eq!(v, serde_json::json!({"color": null}), "Some(None) — снять цвет");
         assert_eq!(serde_json::from_value::<UpdateRoleRequest>(v).unwrap().color, Some(None));
+    }
+
+    #[test]
+    fn message_from_061() {
+        let v = r#"{"id":1,"channel_id":2,"author":{"id":3,"name":"a"},"content":"x","created_at":5,"edited_at":null,"reply_to":null,"attachments":[],"reactions":[],"sticker":null}"#;
+        let m: Message = serde_json::from_str(v).unwrap();
+        assert_eq!((m.quote, m.reply_ping), (None, false));
+    }
+
+    /// Сообщение и событие, как их читает клиент 0.6.1.
+    #[test]
+    fn old_client_reads_reply() {
+        #[derive(Deserialize)]
+        struct OldMessage {
+            id: i64,
+            content: String,
+            #[serde(default)]
+            reply_to: Option<i64>,
+            #[serde(default)]
+            attachments: Vec<Attachment>,
+            #[serde(default)]
+            reactions: Vec<Reaction>,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldEvent {
+            MessageCreated { message: OldMessage },
+        }
+        let author = Author { id: 3, name: "a".into(), display_name: None, avatar: None };
+        for quote in [Some(ReplyQuote::Message { author: author.clone(), kind: QuoteKind::Text, text: "т".into() }), Some(ReplyQuote::Deleted), None] {
+            let message = Message {
+                id: 7,
+                channel_id: 2,
+                author: author.clone(),
+                content: "ответ".into(),
+                created_at: 5,
+                edited_at: None,
+                reply_to: Some(1),
+                attachments: vec![],
+                reactions: vec![],
+                sticker: None,
+                quote,
+                reply_ping: true,
+            };
+            let event = ServerEvent::MessageCreated { message };
+            let json = serde_json::to_string(&event).unwrap();
+            let OldEvent::MessageCreated { message: old } = serde_json::from_str(&json).unwrap();
+            assert_eq!((old.id, old.content.as_str(), old.reply_to), (7, "ответ", Some(1)));
+            assert!(old.attachments.is_empty() && old.reactions.is_empty());
+            assert_eq!(serde_json::from_str::<ServerEvent>(&json).unwrap(), event, "новый клиент читает всё");
+        }
+    }
+
+    #[test]
+    fn old_send_request() {
+        let r: SendMessageRequest = serde_json::from_str(r#"{"content":"x"}"#).unwrap();
+        assert_eq!((r.reply_to, r.reply_ping), (None, false));
     }
 
     #[test]

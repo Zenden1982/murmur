@@ -15,6 +15,7 @@ mod channel_access_ui;
 mod channel_demo;
 mod channels_ui;
 mod chat;
+mod chat_window;
 #[cfg(windows)]
 mod clip;
 mod config;

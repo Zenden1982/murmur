@@ -3,7 +3,11 @@
 //! Новые сообщения доставляются через `GET /events` (Server-Sent Events), а не WebSocket: обычный HTTP-ответ
 //! проходит через системный прокси клиента и reverse proxy без особых настроек (`X-Accel-Buffering: no`).
 
-use std::{collections::HashMap, path::Path as FsPath, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path as FsPath,
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -12,7 +16,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use proto::{Attachment, Author, Message, Reaction, SendMessageRequest, ServerEvent, limits};
+use proto::{Attachment, Author, Message, QuoteKind, Reaction, ReplyQuote, SendMessageRequest, ServerEvent, limits};
 use serde::Deserialize;
 
 use crate::{
@@ -86,6 +90,8 @@ pub(crate) struct ChatTarget {
     pub dm: Option<(i64, i64)>,
     /// Участник сервера с правами **в этом канале** (Some — канал сервера, None — ЛС).
     pub member: Option<perm::MemberCtx>,
+    /// Новое сообщение — ответ: кого уведомить (автора исходного).
+    ping: Option<i64>,
 }
 
 impl ChatTarget {
@@ -116,9 +122,10 @@ impl ChatTarget {
                 return Err(e);
             }
         };
-        match self.audience {
-            Some(audience) => publish(state, audience, event),
-            None => access::publish_channel(state, channel_id, event).await,
+        match (self.audience, event) {
+            (Some(audience), event) => publish(state, audience, event),
+            (None, ServerEvent::MessageCreated { message }) => access::publish_message(state, message, self.ping).await,
+            (None, event) => access::publish_channel(state, channel_id, event).await,
         }
         Ok(())
     }
@@ -134,13 +141,13 @@ pub(crate) async fn chat_target(state: &AppState, id: i64, user_id: i64) -> AppR
         .ok_or(AppError::NotFound)?;
     if ch.server_id.is_none() {
         let (other, opened_by) = crate::dm::dm_member(db, id, user_id).await?.ok_or(AppError::NotFound)?;
-        return Ok(ChatTarget { audience: Some(Audience::Users(vec![user_id, other])), dm: Some((other, opened_by)), member: None });
+        return Ok(ChatTarget { audience: Some(Audience::Users(vec![user_id, other])), dm: Some((other, opened_by)), member: None, ping: None });
     }
     let (m, ch) = perm::channel_member(db, id, user_id).await?;
     if ch.kind != "text" {
         return Err(AppError::BadRequest("это не текстовый канал".into()));
     }
-    Ok(ChatTarget { audience: None, dm: None, member: Some(m) })
+    Ok(ChatTarget { audience: None, dm: None, member: Some(m), ping: None })
 }
 
 /// Реакции на сообщения (одним запросом): message_id → реакции в порядке первой постановки.
@@ -166,7 +173,62 @@ async fn load_reactions(db: &sqlx::SqlitePool, ids: &[i64]) -> AppResult<HashMap
     Ok(out)
 }
 
-/// Строки сообщений → `Message` с вложениями (одним запросом на всю страницу).
+/// Начало текста для цитаты: одной строкой, до `QUOTE_MAX` символов.
+fn excerpt(content: &str) -> String {
+    let line = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(limits::QUOTE_MAX) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct QuoteRow {
+    id: i64,
+    author_id: i64,
+    name: String,
+    display_name: Option<String>,
+    avatar_key: Option<String>,
+    content: String,
+    sticker: Option<String>,
+}
+
+/// Цитаты исходных сообщений (одним запросом): id исходного → цитата. Удалённых и чужого канала здесь нет.
+async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<HashMap<i64, ReplyQuote>> {
+    let ids: HashSet<i64> = rows.iter().filter_map(|r| r.reply_to).collect();
+    let (Some(first), false) = (rows.first(), ids.is_empty()) else { return Ok(HashMap::new()) };
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT m.id, m.author_id, u.name, u.display_name, u.avatar_key, m.content, m.sticker
+         FROM messages m JOIN users u ON u.id = m.author_id
+         WHERE m.deleted_at IS NULL AND m.channel_id = ",
+    );
+    qb.push_bind(first.channel_id).push(" AND m.id IN (");
+    let mut sep = qb.separated(", ");
+    for id in ids {
+        sep.push_bind(id);
+    }
+    qb.push(")");
+    let list: Vec<QuoteRow> = qb.build_query_as().fetch_all(db).await?;
+    Ok(list
+        .into_iter()
+        .map(|q| {
+            let (kind, text) = if q.sticker.is_some() {
+                (QuoteKind::Sticker, String::new())
+            } else {
+                match excerpt(&q.content) {
+                    // сообщений без текста, стикера и вложений не бывает
+                    t if t.is_empty() => (QuoteKind::Attachment, t),
+                    t => (QuoteKind::Text, t),
+                }
+            };
+            let author = Author { id: q.author_id, name: q.name, display_name: q.display_name, avatar: q.avatar_key };
+            (q.id, ReplyQuote::Message { author, kind, text })
+        })
+        .collect())
+}
+
+/// Строки сообщений одного канала → `Message` с вложениями, реакциями и цитатами (каждое — одним запросом на всю
+/// страницу). Цитаты здесь есть всегда: кому они недоступны, решает вызывающий.
 async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<Vec<Message>> {
     let mut by_msg: HashMap<i64, Vec<Attachment>> = HashMap::new();
     if !rows.is_empty() {
@@ -187,6 +249,7 @@ async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let mut reactions = load_reactions(&state.inner.db, &ids).await?;
+    let quotes = load_quotes(&state.inner.db, &rows).await?;
     Ok(rows
         .into_iter()
         .map(|r| Message {
@@ -205,6 +268,8 @@ async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<
             created_at: r.created_at,
             edited_at: r.edited_at,
             reply_to: r.reply_to,
+            quote: r.reply_to.map(|id| quotes.get(&id).cloned().unwrap_or(ReplyQuote::Deleted)),
+            reply_ping: false,
         })
         .collect())
 }
@@ -215,11 +280,14 @@ pub struct HistoryQuery {
     before: Option<i64>,
     /// Сообщения новее этого id (дозапрос после переподключения).
     after: Option<i64>,
+    /// Сообщение с этим id и по половине `limit` до и после него (переход к сообщению).
+    around: Option<i64>,
     limit: Option<u32>,
 }
 
-/// `GET /channels/{id}/messages?before=|after=&limit=` — страница истории, всегда по возрастанию id.
+/// `GET /channels/{id}/messages?before=|after=|around=&limit=` — страница истории, всегда по возрастанию id.
 /// Без параметров — последние `limit` сообщений. Без READ_HISTORY — всегда пусто.
+/// `around`: сообщения нет в этом канале или оно удалено — NotFound.
 pub async fn list_messages(
     State(state): State<AppState>,
     user: AuthUser,
@@ -235,6 +303,12 @@ pub async fn list_messages(
         .limit
         .unwrap_or(limits::HISTORY_PAGE)
         .clamp(1, limits::HISTORY_PAGE_MAX) as i64;
+    if let Some(around) = q.around {
+        if q.before.is_some() || q.after.is_some() {
+            return Err(AppError::BadRequest("around вместе с before и after не поддерживается".into()));
+        }
+        return Ok(Json(with_attachments(&state, rows_around(&state, id, around, limit / 2).await?).await?));
+    }
     let rows: Vec<MessageRow> = match (q.before, q.after) {
         (Some(_), Some(_)) => {
             return Err(AppError::BadRequest(
@@ -269,6 +343,29 @@ pub async fn list_messages(
     Ok(Json(with_attachments(&state, rows).await?))
 }
 
+/// Сообщение `id` и до `half` сообщений с каждой стороны — из одного снимка базы.
+async fn rows_around(state: &AppState, channel_id: i64, id: i64, half: i64) -> AppResult<Vec<MessageRow>> {
+    let mut tx = state.inner.db.begin().await?;
+    let mut rows: Vec<MessageRow> = sqlx::query_as(concat!(select_messages!(), " AND m.id <= ? ORDER BY m.id DESC LIMIT ?"))
+        .bind(channel_id)
+        .bind(id)
+        .bind(half + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+    if rows.first().is_none_or(|r| r.id != id) {
+        return Err(AppError::NotFound);
+    }
+    rows.reverse();
+    let newer: Vec<MessageRow> = sqlx::query_as(concat!(select_messages!(), " AND m.id > ? ORDER BY m.id ASC LIMIT ?"))
+        .bind(channel_id)
+        .bind(id)
+        .bind(half)
+        .fetch_all(&mut *tx)
+        .await?;
+    rows.extend(newer);
+    Ok(rows)
+}
+
 async fn load_message(state: &AppState, channel_id: i64, id: i64) -> AppResult<Message> {
     let rows: Vec<MessageRow> = sqlx::query_as(concat!(select_messages!(), " AND m.id = ?"))
         .bind(channel_id)
@@ -282,13 +379,14 @@ async fn load_message(state: &AppState, channel_id: i64, id: i64) -> AppResult<M
 }
 
 /// `POST /channels/{id}/messages` — отправить. Событие `message_created` получают все, кто видит канал (и сам автор).
+/// Ответ (`reply_to`) — только с READ_HISTORY и пока исходное сообщение не удалено (иначе `reply_gone`).
 pub async fn send_message(
     State(state): State<AppState>,
     user: AuthUser,
     Path(id): Path<i64>,
     ApiJson(req): ApiJson<SendMessageRequest>,
 ) -> AppResult<(StatusCode, Json<Message>)> {
-    let target = chat_target(&state, id, user.id).await?;
+    let mut target = chat_target(&state, id, user.id).await?;
     if let Some((other, opened_by)) = target.dm
         && !crate::dm::can_write(&state.inner.db, user.id, other, Some(opened_by)).await?
     {
@@ -300,6 +398,9 @@ pub async fn send_message(
         .check(user.id)
         .map_err(|retry_after_secs| AppError::RateLimited { retry_after_secs })?;
     target.require(proto::perm::SEND_MESSAGES)?;
+    if req.reply_to.is_some() {
+        target.require(proto::perm::READ_HISTORY)?;
+    }
     let content = req.content.trim().to_string();
     if content.chars().count() > limits::MESSAGE_MAX {
         return Err(AppError::Validation(format!(
@@ -342,17 +443,29 @@ pub async fn send_message(
     }
 
     let mut tx = state.inner.db.begin().await?;
-    let mid = sqlx::query(
-        "INSERT INTO messages (channel_id, author_id, content, created_at, sticker) VALUES (?, ?, ?, ?, ?)",
+    // исходное проверяет сама вставка: удалить его между проверкой и записью ответа нельзя
+    let inserted = sqlx::query(
+        "INSERT INTO messages (channel_id, author_id, content, created_at, sticker, reply_to)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE ?6 IS NULL OR EXISTS (SELECT 1 FROM messages WHERE id = ?6 AND channel_id = ?1 AND deleted_at IS NULL)",
     )
     .bind(id)
     .bind(user.id)
     .bind(&content)
     .bind(now())
     .bind(&sticker)
+    .bind(req.reply_to)
     .execute(&mut *tx)
-    .await?
-    .last_insert_rowid();
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(AppError::ReplyGone);
+    }
+    let mid = inserted.last_insert_rowid();
+    if let Some(orig) = req.reply_to.filter(|_| req.reply_ping && target.member.is_some()) {
+        let author: i64 = sqlx::query_scalar("SELECT author_id FROM messages WHERE id = ?").bind(orig).fetch_one(&mut *tx).await?;
+        // 0 — удалённый аккаунт
+        target.ping = Some(author).filter(|a| *a != user.id && *a != 0);
+    }
     for aid in &ids {
         let n = sqlx::query(
             "UPDATE attachments SET message_id = ? WHERE id = ? AND uploader_id = ? AND message_id IS NULL",
@@ -808,7 +921,7 @@ pub fn spawn_janitor(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_disposition, file_name, sniff_image};
+    use super::{content_disposition, excerpt, file_name, sniff_image};
 
     #[test]
     fn file_names() {
@@ -818,6 +931,16 @@ mod tests {
         assert_eq!(file_name(""), "file");
         assert_eq!(file_name(".."), "file");
         assert_eq!(file_name(&"я".repeat(500)).chars().count(), proto::limits::FILE_NAME_MAX);
+    }
+
+    #[test]
+    fn excerpt_rules() {
+        assert_eq!(excerpt(" а\n\n б "), "а б");
+        assert_eq!(excerpt(&"я".repeat(200)), "я".repeat(200));
+        assert_eq!(excerpt(&"я".repeat(201)), format!("{}…", "я".repeat(200)));
+        // эмодзи из нескольких символов на границе: не больше 200 символов и «…»
+        let family = excerpt(&"👨‍👩‍👧".repeat(300));
+        assert!(family.chars().count() <= 201 && family.ends_with('…'));
     }
 
     #[test]

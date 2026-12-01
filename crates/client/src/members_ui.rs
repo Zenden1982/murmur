@@ -324,6 +324,10 @@ impl Members {
         self.profiles.remove(&id);
     }
 
+    pub fn card_open(&self) -> bool {
+        self.card.is_some()
+    }
+
     /// Открыть карточку профиля у точки.
     pub fn open_card(&mut self, user: i64, pos: Pos2, server: Option<i64>) {
         // MURMUR_CARD_ROLES_LIST=1 — сразу открыть список «+» (проверка вида)

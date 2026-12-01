@@ -48,6 +48,26 @@ pub fn mentions(m: &Message, me: &User) -> bool {
     })
 }
 
+/// Человек сейчас видит новые сообщения канала: он открыт, окно в фокусе, и это не «старое место» (`Chat::is_away`).
+/// Тогда уведомлять не о чем, а канал прочитан.
+pub fn watching(open: bool, focused: bool, away: bool) -> bool {
+    open && focused && !away
+}
+
+/// Уведомлять ли о сообщении: в ЛС — обо всех, в канале — об упоминании и об ответе мне.
+pub fn wants(dm: bool, mention: bool, reply: bool, notify_dm: bool, notify_mention: bool) -> bool {
+    if dm { notify_dm } else { (mention || reply) && notify_mention }
+}
+
+/// Заголовок toast: `channel` — имя канала сервера (None — ЛС), `reply` — это ответ мне.
+pub fn title(who: &str, channel: Option<&str>, reply: bool) -> String {
+    match channel {
+        None => who.to_string(),
+        Some(ch) if reply => format!("Ответ от {who} · #{ch}"),
+        Some(ch) => format!("{who} · #{ch}"),
+    }
+}
+
 /// Короткий текст сообщения для toast.
 pub fn preview(m: &Message) -> String {
     let t: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -327,5 +347,31 @@ mod tests {
         assert!(Dnd::On.active(false));
         assert!(Dnd::Auto.active(true));
         assert!(!Dnd::Auto.active(false));
+    }
+
+    #[test]
+    fn watching_rules() {
+        assert!(watching(true, true, false));
+        for (open, focused, away) in [(false, true, false), (true, false, false), (true, true, true), (false, false, true)] {
+            assert!(!watching(open, focused, away), "{open} {focused} {away}");
+        }
+    }
+
+    #[test]
+    fn reply_notifies_like_mention() {
+        for (mention, reply) in [(true, false), (false, true), (true, true)] {
+            assert!(wants(false, mention, reply, false, true), "{mention} {reply}");
+            assert!(!wants(false, mention, reply, true, false), "выключено: {mention} {reply}");
+        }
+        assert!(!wants(false, false, false, true, true), "обычное сообщение канала");
+        assert!(wants(true, false, false, true, false));
+        assert!(!wants(true, true, true, false, true), "ЛС — только своя настройка");
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(title("Аня", None, false), "Аня");
+        assert_eq!(title("Аня", Some("общий"), false), "Аня · #общий");
+        assert_eq!(title("Аня", Some("общий"), true), "Ответ от Аня · #общий");
     }
 }

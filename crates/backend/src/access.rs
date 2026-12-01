@@ -8,7 +8,7 @@ use std::{
 };
 
 use proto::{
-    AccessTarget, Category, Channel, ChannelKind, ChannelLayout, ServerEvent, VoiceRoster,
+    AccessTarget, Category, Channel, ChannelKind, ChannelLayout, Message, ServerEvent, VoiceRoster,
     perm::{self, Overwrite},
 };
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
@@ -423,9 +423,9 @@ fn resync(state: &AppState, server_id: i64, error: AppError) {
     publish(state, Audience::Server(server_id), ServerEvent::Resync);
 }
 
-/// Отправить событие канала сервера тем, кто видит канал прямо сейчас. Канала уже нет — никому.
-/// Очерёдность событий не гарантирует: события чата отправляет `chat::ChatTarget::publish` под блокировкой канала.
-pub async fn publish_channel(state: &AppState, channel_id: i64, event: ServerEvent) {
+/// Снимок доступа сервера, которому принадлежит канал. None — отправлять событие некому: канала уже нет
+/// или доступ не посчитать (тогда участники получили Resync).
+async fn channel_access(state: &AppState, channel_id: i64) -> Option<Access> {
     // Сервер канала и снимок — из одной транзакции чтения.
     let read = async {
         let mut tx = state.inner.db.begin().await?;
@@ -434,27 +434,58 @@ pub async fn publish_channel(state: &AppState, channel_id: i64, event: ServerEve
         let Some(server_id) = server_id.flatten() else { return Ok(None) };
         Ok::<_, AppError>(Some((server_id, Access::load(&mut tx, server_id).await)))
     };
-    let access = match read.await {
-        Ok(Some((_, Ok(access)))) => access,
-        Ok(Some((server_id, Err(e)))) => return resync(state, server_id, e),
-        Ok(None) => return,
+    match read.await {
+        Ok(Some((_, Ok(access)))) => Some(access),
+        Ok(Some((server_id, Err(e)))) => {
+            resync(state, server_id, e);
+            None
+        }
+        Ok(None) => None,
         Err(e) => {
             tracing::error!(channel_id, error = ?e, "не удалось найти сервер канала — событие не отправлено");
-            return;
+            None
         }
-    };
+    }
+}
+
+/// Отправить событие канала сервера тем, кто видит канал прямо сейчас. Канала уже нет — никому.
+/// Очерёдность событий не гарантирует: события чата отправляет `chat::ChatTarget::publish` под блокировкой канала.
+pub async fn publish_channel(state: &AppState, channel_id: i64, event: ServerEvent) {
+    // у нового сообщения цитата положена не всем
+    if let ServerEvent::MessageCreated { message } = event {
+        return publish_message(state, message, None).await;
+    }
+    if let Some(access) = channel_access(state, channel_id).await {
+        publish(state, Audience::Users(access.viewers(channel_id)), event);
+    }
+}
+
+/// То же для нового сообщения. Цитату получают только те, у кого есть READ_HISTORY; `ping` — кому пометить его
+/// как «ответ мне» (если он видит канал). Все — из одного снимка, каждому уходит ровно одно событие.
+pub async fn publish_message(state: &AppState, message: Message, ping: Option<i64>) {
+    let channel_id = message.channel_id;
+    let Some(access) = channel_access(state, channel_id).await else { return };
+    let reads = |uid: &i64| perm::has(access.perms(*uid, Object::Channel(channel_id)), perm::READ_HISTORY);
     let viewers = access.viewers(channel_id);
-    if let ServerEvent::MessageCreated { message } = &event
-        && !message.attachments.is_empty()
-    {
+    if !message.attachments.is_empty() {
         // Пара запоминается до отправки: получив событие, человек сразу может запросить вложение.
-        for &uid in &viewers {
-            if state.inner.online.is_online(uid) && !perm::has(access.perms(uid, Object::Channel(channel_id)), perm::READ_HISTORY) {
-                state.inner.live_grants.add(uid, channel_id, message.id, now());
+        for &uid in viewers.iter().filter(|uid| state.inner.online.is_online(**uid) && !reads(uid)) {
+            state.inner.live_grants.add(uid, channel_id, message.id, now());
+        }
+    }
+    if message.reply_to.is_none() {
+        return publish(state, Audience::Users(viewers), ServerEvent::MessageCreated { message });
+    }
+    let (readers, others): (Vec<i64>, Vec<i64>) = viewers.into_iter().partition(reads);
+    let closed = Message { quote: None, ..message.clone() };
+    for (users, message) in [(readers, message), (others, closed)] {
+        let (pinged, rest): (Vec<i64>, Vec<i64>) = users.into_iter().partition(|uid| Some(*uid) == ping);
+        for (users, reply_ping) in [(pinged, true), (rest, false)] {
+            if !users.is_empty() {
+                publish(state, Audience::Users(users), ServerEvent::MessageCreated { message: Message { reply_ping, ..message.clone() } });
             }
         }
     }
-    publish(state, Audience::Users(viewers), event);
 }
 
 /// Отправить нынешний состав голосового канала тем, кто его видит. Под той же блокировкой, что и `changed`:

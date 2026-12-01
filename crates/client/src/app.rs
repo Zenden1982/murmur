@@ -724,6 +724,8 @@ impl App {
             created_at: chrono::Utc::now().timestamp() - mins_ago * 60,
             edited_at: None,
             reply_to: None,
+            quote: None,
+            reply_ping: false,
             attachments: Vec::new(),
             reactions: if id == 2 { vec![proto::Reaction { name: "fire".into(), users: vec![1, 2] }, proto::Reaction { name: "+1".into(), users: vec![3] }, proto::Reaction { name: "🦆".into(), users: vec![2] }] } else { Vec::new() },
             sticker: None,
@@ -732,6 +734,26 @@ impl App {
             let texts = ["Туттуру!", "Го в катку через 5 минут? 😎🎮 Кто не придёт — тот 🐢.", "Я после пар, часов в восемь, а потом ещё надо сделать лабораторную по физике и сходить в магазин за хлебом и молоком, так что не ждите.", "🔥🔥"];
             let v: Vec<proto::Message> = (0..n).map(|i| msg(100 + i, ((i % 3) + 1, ["tester", "mayuri", "kurisu"][(i % 3) as usize]), texts[(i % 4) as usize], (n - i) / 2)).collect();
             self.chat.demo_seed(3, v);
+        } else if std::env::var_os("MURMUR_DEMO_REPLIES").is_some() {
+            // MURMUR_DEMO_REPLIES=1 — ответы с цитатами во всех состояниях
+            use proto::{QuoteKind, ReplyQuote};
+            let quote = |author: (i64, &str), kind, text: &str| {
+                let author = proto::Author { id: author.0, name: author.1.into(), display_name: None, avatar: None };
+                Some(ReplyQuote::Message { author, kind, text: text.into() })
+            };
+            let reply = |to: i64, quote, m: proto::Message| proto::Message { reply_to: Some(to), quote, ..m };
+            let (me, mayuri, kurisu) = ((1, "tester"), (2, "mayuri"), (3, "kurisu"));
+            let long = "Я после пар, часов в восемь, а потом ещё надо сделать лабораторную по физике 🔥 и сходить в магазин за хлебом и молоком, так что начинайте без меня";
+            self.chat.demo_seed(3, vec![
+                msg(11, mayuri, "Во сколько сегодня собираемся?", 42),
+                reply(11, quote(mayuri, QuoteKind::Text, "Во сколько сегодня собираемся?"), msg(12, kurisu, "Давай в девять, раньше не успею", 40)),
+                msg(13, kurisu, "Если что — напишу", 40),
+                reply(9, quote(kurisu, QuoteKind::Text, long), msg(14, me, "Ок, подождём 🐢", 30)),
+                reply(8, quote(me, QuoteKind::Attachment, ""), msg(15, mayuri, "Отличный кадр!", 20)),
+                reply(7, quote(mayuri, QuoteKind::Sticker, ""), msg(16, kurisu, "Туттуру!", 12)),
+                reply(6, Some(ReplyQuote::Deleted), msg(17, me, "Согласен", 6)),
+                reply(5, None, msg(18, mayuri, "И я тоже", 1)),
+            ]);
         } else {
         self.chat.demo_seed(3, vec![
             msg(1, (2, "mayuri"), "Туттуру! Кто сегодня в катку?", 42),
@@ -1233,15 +1255,16 @@ impl App {
         }
         let focused = self.ctx.input(|i| i.focused);
         let open = matches!(self.view, View::Dm(id) | View::Text(id) if id == m.channel_id);
-        if open && focused {
+        if crate::notify::watching(open, focused, self.chat.is_away(m.channel_id)) {
             return; // смотрю прямо сейчас
         }
-        let mention = server.is_some() && self.me.as_ref().is_some_and(|u| crate::notify::mentions(m, u));
-        let wanted = if server.is_none() { self.settings.notify_dm } else { mention && self.settings.notify_mention };
-        if !wanted {
+        let dm = server.is_none();
+        let reply = !dm && m.reply_ping;
+        let mention = !dm && self.me.as_ref().is_some_and(|u| crate::notify::mentions(m, u));
+        if !crate::notify::wants(dm, mention, reply, self.settings.notify_dm, self.settings.notify_mention) {
             return;
         }
-        if mention {
+        if mention || reply {
             *self.mention_counts.entry(m.channel_id).or_insert(0) += 1;
         }
         if self.settings.dnd.active(self.streaming_now) {
@@ -1251,13 +1274,9 @@ impl App {
         if !focused {
             if self.settings.notify_toast {
                 let who = m.author.display_name.clone().unwrap_or_else(|| m.author.name.clone());
-                let (title, tag) = match server {
-                    None => (who, format!("dm:{}", m.channel_id)),
-                    Some(s) => {
-                        let ch = self.model.channels(s).iter().find(|c| c.id == m.channel_id).map(|c| c.name.clone()).unwrap_or_default();
-                        (format!("{who} · #{ch}"), format!("ch:{}", m.channel_id))
-                    }
-                };
+                let channel = server.map(|s| self.model.channels(s).iter().find(|c| c.id == m.channel_id).map(|c| c.name.clone()).unwrap_or_default());
+                let title = crate::notify::title(&who, channel.as_deref(), reply);
+                let tag = format!("{}:{}", if dm { "dm" } else { "ch" }, m.channel_id);
                 self.notifier.toast(&title, &crate::notify::preview(m), &tag);
             }
             if self.settings.notify_flash {
@@ -1271,11 +1290,13 @@ impl App {
         if let Some(tag) = crate::notify::take_click() {
             if let Some(id) = tag.strip_prefix("dm:").and_then(|s| s.parse::<i64>().ok()) {
                 self.view = View::Dm(id);
+                self.chat.show_latest(id);
             } else if let Some(id) = tag.strip_prefix("ch:").and_then(|s| s.parse::<i64>().ok())
                 && let Some(s) = self.model.servers.iter().map(|s| s.id).find(|s| self.model.channels(*s).iter().any(|c| c.id == id))
             {
                 self.select_server(s);
                 self.view = View::Text(id);
+                self.chat.show_latest(id);
             }
         }
         let unread = &self.unread;
@@ -1303,8 +1324,8 @@ impl App {
             View::Text(id) | View::Dm(id) => Some(id),
             View::Voice | View::Friends | View::NoChannels(_) => None,
         };
-        if focused
-            && let Some(id) = open
+        if let Some(id) = open
+            && crate::notify::watching(true, focused, self.chat.is_away(id))
             && self.unread.count(id) > 0
         {
             self.unread.mark_read(id);
@@ -1984,6 +2005,7 @@ impl App {
         self.chat.ensure_stream();
         self.leave_if_gone(&vs);
         self.enforce_voice_rights(&vs);
+        self.chat.set_overlay(egui::Popup::is_any_open(ui.ctx()) || self.members.card_open());
         self.sync_focus(ui, &vs);
         self.speech_repaint(ui, &vs);
         self.ui_remote(ui.ctx(), &vs);
@@ -3779,7 +3801,8 @@ impl App {
                 }
             }
         }
-        if esc && !modal_open {
+        // в звонке ЛС переписка — под сценой: Esc, которое отменяет ответ, трансляцию не закрывает
+        if esc && !modal_open && !self.chat.takes_escape() {
             if self.fullscreen {
                 self.set_fullscreen(&ctx, false);
             } else if self.focus.is_some() {
@@ -4384,7 +4407,7 @@ impl App {
         let s = &mut self.settings;
         for (text, tip, val) in [
             ("Личные сообщения", "", &mut s.notify_dm),
-            ("Упоминания (@ник, @все)", "В каналах уведомляют только упоминания; остальное — просто счётчик непрочитанных", &mut s.notify_mention),
+            ("Упоминания и ответы", "В каналах уведомляют только упоминания (@ник, @все) и ответы; остальное — просто счётчик непрочитанных", &mut s.notify_mention),
             ("Входящие звонки", "", &mut s.notify_call),
             ("Всплывающее окно Windows", "Когда окно Murmur не в фокусе; клик открывает чат", &mut s.notify_toast),
             ("Мигание в панели задач", "", &mut s.notify_flash),
