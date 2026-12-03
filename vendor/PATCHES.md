@@ -47,3 +47,17 @@ already initialized»). Эхоподавление теперь только п�
 - `src/lazy_load_deps_for/` (4,6 МБ) — нужен только для Linux-сборки desktop_capturer. Для сборки под Linux вернуть
   из оригинального крейта.
 - `test/`, `Cargo.lock`, `.cargo_vcs_info.json`.
+
+## eframe 0.36.2: бэкпорт egui#8832 — паника immediate-viewport при свёрнутом окне (2026-12-03)
+У eframe 0.36.2 `new_events` звал `check_redraw_requests` **без** `with_event_loop_context`. Для невидимых/свёрнутых
+окон eframe обслуживает перерисовку именно оттуда (RedrawRequested им не приходит), и если приложение открывало
+immediate-viewport (у нас — окно мини-плеера трансляции, `ui_pip`), окно viewport'а создать было нечем:
+`render_immediate_viewport` возвращался, не вызвав колбэк, и `show_viewport_immediate` паниковал
+«egui backend is implemented incorrectly - the user callback was never called». У друга крашилось при
+сворачивании/трее с открытым мини-плеером (логи 02–03.12, egui#8470).
+
+- `eframe/src/native/run.rs` — вызов обёрнут в `event_loop_context::with_event_loop_context`, как во всех
+  остальных обработчиках. Это бэкпорт коммита emilk/egui 9bb68fc (PR #8832) один в один, помечен «Murmur patch».
+- Удалены `Cargo.lock`, `.cargo_vcs_info.json`, `.cargo-ok`.
+- При обновлении eframe: если новая версия содержит egui#8832 (включён после 0.36.2) — патч и вендоринг убрать;
+  иначе скопировать новый eframe из `~/.cargo/registry/src/*/` и применить заново (он маленький).

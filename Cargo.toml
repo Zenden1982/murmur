@@ -9,6 +9,9 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 # Патч WebRTC: громкость удалённого аудиотрека (AudioTrackInterface::SetVolume). См. vendor/PATCHES.md.
+# Патч eframe: бэкпорт egui#8832 — паника «user callback was never called» при открытии immediate-viewport
+# (окно мини-плеера), пока главное окно свёрнуто/в трее. См. vendor/PATCHES.md.
 [patch.crates-io]
 webrtc-sys = { path = "vendor/webrtc-sys" }
 libwebrtc = { path = "vendor/libwebrtc" }
+eframe = { path = "vendor/eframe" }
