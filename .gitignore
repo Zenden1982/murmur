@@ -11,6 +11,8 @@ data/
 
 # Внутренние заметки (копия — на домашнем сервере ~/backups/murmur)
 /CLAUDE.md
+/AGENTS.md
+/.ai/
 /HANDOFF.md
 /NOTES.md
 /PLAN.md
