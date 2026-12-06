@@ -36,6 +36,10 @@ pub mod limits {
     /// Сообщений в одной странице истории (по умолчанию / максимум).
     pub const HISTORY_PAGE: u32 = 50;
     pub const HISTORY_PAGE_MAX: u32 = 100;
+    /// Результатов поиска на одной странице.
+    pub const SEARCH_PAGE: u32 = 25;
+    /// Длина поискового запроса, символов.
+    pub const SEARCH_QUERY_MAX: usize = 200;
     /// Название сервера и категории, символов.
     pub const SERVER_NAME_MAX: usize = 50;
     pub const CATEGORY_NAME_MAX: usize = 50;
@@ -928,6 +932,17 @@ pub struct Message {
     /// Личный признак события `message_created`: это ответ мне, уведомить. В истории и ответах на запросы — false.
     #[serde(default)]
     pub reply_ping: bool,
+}
+
+/// `GET /servers/{id}/search` и `GET /dms/{channel_id}/search`: страница результатов (`limits::SEARCH_PAGE`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResults {
+    /// Сколько всего нашлось (на всех страницах).
+    pub total: u32,
+    /// Основы слов, по которым искал сервер (для подсветки).
+    #[serde(default)]
+    pub terms: Vec<String>,
+    pub messages: Vec<Message>,
 }
 
 /// Исходное сообщение в ответе. Сервер каждый раз собирает её заново, копия не хранится.

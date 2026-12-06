@@ -27,6 +27,7 @@ use crate::picker::{self, Picker};
 use crate::hotkeys::{self, Action as HkAction, Hotkeys};
 use crate::ptt::{self, Ptt};
 use crate::servers_ui::{self, ServersUi};
+use crate::search::{self, Scope as SearchScope, Search, SearchAct};
 use crate::kit::{self, DockStyle};
 use crate::layers::Quality;
 use crate::link::LinkState;
@@ -306,6 +307,7 @@ pub struct App {
     watch_pending: Option<(String, Instant)>,
     /// Текстовый чат.
     chat: Chat,
+    search: Search,
     /// Имена и аватары.
     people: People,
     friends: crate::friends::Friends,
@@ -551,6 +553,7 @@ impl App {
             pip_win_w: pip_window.map_or(400.0, |(_, _, w)| w),
             watch_pending: None,
             chat,
+            search: Search::default(),
             people,
             members,
             summon: None,
@@ -881,9 +884,13 @@ impl App {
         let mut reread = false;
         for change in self.model.take_access_changes() {
             match change {
-                AccessChange::Gone(id) => self.on_channel_gone(id),
+                AccessChange::Gone(id) => {
+                    self.search.forget_channel(id);
+                    self.on_channel_gone(id);
+                }
                 AccessChange::Gained(_) => reread = true,
                 AccessChange::HistoryLost(id) => {
+                    self.search.forget_channel(id);
                     self.chat.clear_history(id);
                     // дальше непрочитанные — только по новым сообщениям
                     self.unread.forget(id);
@@ -1004,6 +1011,8 @@ impl App {
     fn set_api(&mut self, api: Api) {
         self.api = api.clone();
         self.chat.set_api(api.clone());
+        self.search.close(&self.ctx);
+        self.search.reset();
         self.people.set_api(api.clone());
         self.friends.set_api(api.clone());
         self.members.set_api(api.clone());
@@ -2005,6 +2014,12 @@ impl App {
         self.chat.ensure_stream();
         self.leave_if_gone(&vs);
         self.enforce_voice_rights(&vs);
+        self.sync_search_scope(ui.ctx());
+        let search_keys = !self.fullscreen && !self.window_open() && !self.chat.lightbox_open()
+            && !egui::Popup::is_any_open(ui.ctx());
+        if search_keys && self.visible_search_scope().is_some() {
+            self.search.escape(ui);
+        }
         self.chat.set_overlay(egui::Popup::is_any_open(ui.ctx()) || self.members.card_open());
         self.sync_focus(ui, &vs);
         self.speech_repaint(ui, &vs);
@@ -2015,13 +2030,15 @@ impl App {
             return;
         }
         self.ui_sidebar(ui, &vs);
+        self.sync_search_scope(ui.ctx());
+        let search_scope = self.visible_search_scope();
+        if search_keys && search_scope.is_some()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        {
+            self.search.focus(ui.ctx());
+        }
         self.ui_header(ui, &vs);
         self.ui_dock(ui, &vs);
-        let text_channel = match self.view {
-            View::Text(id) => self.channels.iter().find(|c| c.id == id).cloned(),
-            View::Dm(id) => self.dms.get(id).map(crate::dms::chat_channel),
-            View::Voice | View::Friends | View::NoChannels(_) => None,
-        };
         // список участников справа — на сервере (голос или текстовый канал), если включён
         let members_server = match self.view {
             View::Text(_) => self.model.active,
@@ -2031,7 +2048,8 @@ impl App {
         // отладка (скриншоты): MURMUR_DEMO_MEMBERS=1 — список участников и в демо
         let demo_members = cfg!(debug_assertions) && self.demo && std::env::var_os("MURMUR_DEMO_MEMBERS").is_some();
         let members_server = if demo_members { Some(1) } else { members_server };
-        let members_server = members_server.filter(|_| self.settings.members_open && (!self.demo || demo_members));
+        let search_panel = search_scope.filter(|_| self.search.open);
+        let members_server = members_server.filter(|_| search_panel.is_none() && self.settings.members_open && (!self.demo || demo_members));
         // канал для списка: открытый текстовый, иначе голосовой на сцене; чужой сервер или старый бэкенд — все участники
         let panel_channel = members_server.and_then(|sid| {
             let stage = vs.channel.as_ref().filter(|c| self.view == View::Voice && !crate::dms::is_dm(c) && vs.conn != Conn::Idle);
@@ -2042,7 +2060,35 @@ impl App {
             open.map(|c| self.model.current(c)).filter(|c| c.server_id == sid)
         });
         self.members.set_channel(panel_channel, !self.demo && panel_channel.is_some_and(|c| self.model.supports_access(c)));
-        if let Some(sid) = members_server {
+        if let Some(scope) = search_panel {
+            let margin = kit::PAD.round() as i8;
+            let action = egui::Panel::right("search-results")
+                .exact_size(search::PANEL_WIDTH.min((ui.available_width() - 150.0).max(0.0)))
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(t::p().surface).inner_margin(Margin::same(margin)))
+                .show(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().vline(r.left() - f32::from(margin), r.y_range().expand(f32::from(margin)), Stroke::new(1.0, t::p().border));
+                    search::panel(ui, &self.search, scope, &self.model, &self.people, &mut self.chat)
+                }).inner;            if let Some(act) = action {
+                match act {
+                    SearchAct::Jump { channel, message } => {
+                        if matches!(scope, SearchScope::Server(_)) {
+                            self.view = View::Text(channel);
+                        }
+                        self.chat.jump_to(channel, message);
+                        self.search.selected = Some(message);
+                        ui.ctx().request_repaint();
+                    }
+                    SearchAct::Close => {
+                        self.search.close(ui.ctx());
+                        ui.ctx().request_repaint();
+                    }
+                    _ => self.search.repeat(act, &self.api, self.rt.handle(), ui.ctx(), scope),
+                }
+            }
+        } else if let Some(sid) = members_server {
             let speaking: Vec<i64> = vs.peers.iter().filter(|p| p.speaking).filter_map(|p| p.identity.parse().ok()).collect();
             egui::Panel::right("members")
                 .exact_size(crate::members_ui::WIDTH)
@@ -2069,6 +2115,11 @@ impl App {
                 });
             });
         } else {
+        let text_channel = match self.view {
+            View::Text(id) => self.channels.iter().find(|c| c.id == id).cloned(),
+            View::Dm(id) => self.dms.get(id).map(crate::dms::chat_channel),
+            View::Voice | View::Friends | View::NoChannels(_) => None,
+        };
         match text_channel {
             Some(ch) => {
                 if let View::Dm(id) = self.view
@@ -3174,6 +3225,24 @@ impl App {
         });
     }
 
+    fn sync_search_scope(&mut self, ctx: &egui::Context) {
+        let scope = match self.view {
+            View::Dm(id) => Some(SearchScope::Dm(id)),
+            _ => self.model.active.map(SearchScope::Server),
+        };
+        self.search.set_scope(ctx, scope);
+    }
+
+    fn visible_search_scope(&self) -> Option<SearchScope> {
+        match self.view {
+            View::Text(id) if self.channels.iter().any(|ch| ch.id == id) => {
+                self.model.active.map(SearchScope::Server)
+            }
+            View::Dm(id) if self.dms.get(id).is_some() => Some(SearchScope::Dm(id)),
+            _ => None,
+        }
+    }
+
     fn ui_header(&mut self, ui: &mut Ui, vs: &VoiceState) {
         egui::Panel::top("head")
             .exact_size(64.0)
@@ -3205,8 +3274,13 @@ impl App {
                     && let Some(dm) = self.dms.get(id).cloned()
                 {
                     let me = self.me.as_ref().map(|u| u.id).unwrap_or(0);
+                    let users: Vec<_> = self.people.user(me).into_iter().chain([&dm.user]).collect();
                     let in_call = vs.channel.as_ref().is_some_and(|c| crate::dms::is_dm(c) && c.id == id) && vs.conn != Conn::Idle;
-                    if let Some(crate::dms::HeaderAct::Call) = crate::dms::header(ui, &self.people, &dm, self.friends.online(dm.user.id), me, in_call) {
+                    if let Some(crate::dms::HeaderAct::Call) = crate::dms::header(ui, &self.people, &dm, self.friends.online(dm.user.id), me, in_call, |ui, scope| {
+                        if search::field(ui, &mut self.search, scope, &self.people, &users, &[]) {
+                            self.search.submit(&self.api, self.rt.handle(), ui.ctx(), scope);
+                        }
+                    }) {
                         self.join_voice(crate::dms::call_channel(&dm));
                     }
                     return;
@@ -3245,11 +3319,22 @@ impl App {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.model.active.is_some() && !self.demo {
-                            let on = self.settings.members_open;
+                            let search_open = self.visible_search_scope().is_some() && self.search.open;
+                            let on = self.settings.members_open && !search_open;
                             let state = if on { kit::IconState::Active } else { kit::IconState::Normal };
                             if kit::icon_button(ui, ph::USERS, state, if on { "Скрыть участников" } else { "Участники" }).clicked() {
+                                self.search.close(ui.ctx());
                                 self.settings.members_open = !on;
                                 self.settings.save();
+                            }
+                        }
+                        if let Some(scope @ SearchScope::Server(server)) = self.visible_search_scope() {
+                            let users: Vec<_> = self.model.members.get(&server).into_iter().flatten()
+                                .map(|member| &member.user).collect();
+                            let channels: Vec<_> = self.channels.iter()
+                                .filter(|ch| search::can_search_channel(&self.model, ch)).collect();
+                            if search::field(ui, &mut self.search, scope, &self.people, &users, &channels) {
+                                self.search.submit(&self.api, self.rt.handle(), ui.ctx(), scope);
                             }
                         }
                         if let Some(rtt) = vs.rtt {
@@ -5641,6 +5726,11 @@ impl eframe::App for App {
                 continue;
             }
             self.chat.on_server(&e);
+            match &e {
+                proto::ServerEvent::MessageDeleted { channel_id, message_id } => self.search.on_deleted(*channel_id, *message_id),
+                proto::ServerEvent::MessageEdited { channel_id, message_id, content, .. } => self.search.on_edited(*channel_id, *message_id, content),
+                _ => {}
+            }
             for u in self.chat.take_users() {
                 if let Some(me) = self.me.as_mut().filter(|m| m.id == u.id) {
                     me.display_name = u.display_name.clone();
@@ -5709,6 +5799,8 @@ impl eframe::App for App {
                 self.servers.reload_one(server.clone(), self.model.seq());
             }
         }
+        self.search.on_result();
+        self.search.refetch(&self.api, self.rt.handle(), &self.ctx);
         if self.friends.poll(&mut self.people) {
             crate::sounds::play(crate::sounds::Sound::ViewerJoin);
         }

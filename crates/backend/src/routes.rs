@@ -10,7 +10,7 @@ use proto::{
 use tower_http::{services::ServeDir, trace::TraceLayer};
 
 use crate::{
-    AppState, SESSION_TTL, access_api::{self, CATEGORY, CHANNEL}, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, servers, voice,
+    AppState, SESSION_TTL, access_api::{self, CATEGORY, CHANNEL}, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, search, servers, voice,
     db::{self},
     error::{AppError, AppResult},
     extract::{ApiJson, AuthUser, ClientIp},
@@ -90,6 +90,8 @@ pub fn router(state: AppState) -> Router {
         .route("/friends/{id}", delete(friends::remove))
         .route("/dms", get(dm::list).post(dm::open))
         .route("/dms/{id}/call", post(dm::call).delete(dm::hang_up))
+        .route("/dms/{id}/search", get(search::dm))
+        .route("/servers/{id}/search", get(search::server))
         .route("/calls", get(groupcalls::list).post(groupcalls::create))
         .route("/calls/{id}/join", post(groupcalls::join))
         .route("/calls/{id}/invite", post(groupcalls::invite))

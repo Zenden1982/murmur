@@ -50,6 +50,7 @@ mod reactions;
 mod roles_ui;
 mod remote;
 mod remote_ui;
+mod search;
 mod sounds;
 mod stream;
 mod theme;

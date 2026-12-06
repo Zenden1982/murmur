@@ -284,7 +284,15 @@ pub enum HeaderAct {
 }
 
 /// Шапка диалога: аватар, имя, «в сети», справа — звонок. `online`: None — не друг (статус неизвестен).
-pub fn header(ui: &mut Ui, people: &People, dm: &DmChannel, online: Option<bool>, me: i64, in_this_call: bool) -> Option<HeaderAct> {
+pub fn header(
+    ui: &mut Ui,
+    people: &People,
+    dm: &DmChannel,
+    online: Option<bool>,
+    me: i64,
+    in_this_call: bool,
+    search: impl FnOnce(&mut Ui, crate::search::Scope),
+) -> Option<HeaderAct> {
     let p = t::p();
     let mut act = None;
     ui.horizontal_centered(|ui| {
@@ -296,13 +304,19 @@ pub fn header(ui: &mut Ui, people: &People, dm: &DmChannel, online: Option<bool>
             ui.painter().circle_filled(c, 6.0, p.bg);
             ui.painter().circle_filled(c, 4.0, if on { p.status_online } else { p.status_offline });
         }
-        ui.label(RichText::new(dm.user.shown_name()).font(t::xbold(18.0)));
+        ui.scope(|ui| {
+            ui.set_max_width((ui.available_width() - 380.0).max(64.0));
+            ui.add(egui::Label::new(RichText::new(dm.user.shown_name()).font(t::xbold(18.0))).truncate());
+        });
         let sub = match online {
             Some(true) => "в сети".to_string(),
             Some(false) => "не в сети".to_string(),
             None => dm.user.name.clone(),
         };
-        ui.label(RichText::new(sub).size(13.5).color(p.text_muted));
+        ui.scope(|ui| {
+            ui.set_max_width(112.0);
+            ui.add(egui::Label::new(RichText::new(sub).size(13.5).color(p.text_muted)).truncate());
+        });
         // кнопка звонка — рядом с именем, а не у правого края окна (на широком экране она уезжала далеко)
         ui.add_space(8.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -317,6 +331,9 @@ pub fn header(ui: &mut Ui, people: &People, dm: &DmChannel, online: Option<bool>
             } else if kit::icon_button(ui, ph::PHONE, kit::IconState::Normal, "Позвонить").clicked() {
                 act = Some(HeaderAct::Call);
             }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            search(ui, crate::search::Scope::Dm(dm.id));
         });
     });
     act

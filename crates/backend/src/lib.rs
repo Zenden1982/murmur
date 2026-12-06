@@ -23,6 +23,7 @@ mod media;
 mod invites;
 mod profile;
 mod roles;
+pub mod search;
 mod servers;
 pub mod voice;
 mod extract;
@@ -60,6 +61,9 @@ pub const MEDIA_CHANGES: u32 = 10;
 /// Лимит просмотров приглашения без входа (отдельно от входа: страницу приглашения открывают часто).
 pub const PREVIEW_ATTEMPTS: u32 = 60;
 pub const MEDIA_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// Лимит поисковых запросов на пользователя (свой: поиск не съедает лимит отправки).
+pub const SEARCHES: u32 = 30;
+pub const SEARCH_WINDOW: Duration = Duration::from_secs(60);
 /// Очередь событий одна на все потоки: отставший больше чем на столько получает `resync`. С запасом на большой
 /// сервер: одно изменение доступа — это раскладка каждому участнику и состав каждого голосового канала.
 const EVENTS_QUEUE: usize = 1024;
@@ -77,6 +81,7 @@ pub struct Inner {
     pub chat_limiter: RateLimiter<i64>,
     pub upload_limiter: RateLimiter<i64>,
     pub media_limiter: RateLimiter<i64>,
+    pub search_limiter: RateLimiter<i64>,
     /// Запись картинки + смена ключа + удаление старого файла — по одному (ключи-хеши общие, S12).
     pub image_lock: tokio::sync::Mutex<()>,
     pub preview_limiter: RateLimiter,
@@ -149,6 +154,7 @@ impl AppState {
                 chat_limiter: RateLimiter::new(CHAT_MESSAGES, CHAT_WINDOW),
                 upload_limiter: RateLimiter::new(UPLOADS, UPLOADS_WINDOW),
                 media_limiter: RateLimiter::new(MEDIA_CHANGES, MEDIA_WINDOW),
+                search_limiter: RateLimiter::new(SEARCHES, SEARCH_WINDOW),
                 image_lock: tokio::sync::Mutex::new(()),
                 preview_limiter: RateLimiter::new(PREVIEW_ATTEMPTS, AUTH_WINDOW),
                 uploads_dir,

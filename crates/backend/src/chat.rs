@@ -44,7 +44,7 @@ macro_rules! select_messages {
 }
 
 #[derive(sqlx::FromRow)]
-struct MessageRow {
+pub(crate) struct MessageRow {
     id: i64,
     channel_id: i64,
     author_id: i64,
@@ -181,6 +181,7 @@ async fn load_reactions(db: &sqlx::SqlitePool, ids: &[i64]) -> AppResult<HashMap
 #[derive(sqlx::FromRow)]
 struct QuoteRow {
     id: i64,
+    channel_id: i64,
     author_id: i64,
     name: String,
     display_name: Option<String>,
@@ -190,16 +191,18 @@ struct QuoteRow {
     edited_at: Option<i64>,
 }
 
-/// Цитаты исходных сообщений (одним запросом): id исходного → цитата. Удалённых и чужого канала здесь нет.
-async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<HashMap<i64, ReplyQuote>> {
+/// Цитаты исходных сообщений (одним запросом): id исходного → (его канал, цитата). Удалённых здесь нет; цитату из
+/// чужого канала отсекает вызывающий (строки поиска — из разных каналов).
+async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<HashMap<i64, (i64, ReplyQuote)>> {
     let ids: HashSet<i64> = rows.iter().filter_map(|r| r.reply_to).collect();
-    let (Some(first), false) = (rows.first(), ids.is_empty()) else { return Ok(HashMap::new()) };
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT m.id, m.author_id, u.name, u.display_name, u.avatar_key, m.content, m.sticker, m.edited_at
+        "SELECT m.id, m.channel_id, m.author_id, u.name, u.display_name, u.avatar_key, m.content, m.sticker, m.edited_at
          FROM messages m JOIN users u ON u.id = m.author_id
-         WHERE m.deleted_at IS NULL AND m.channel_id = ",
+         WHERE m.deleted_at IS NULL AND m.id IN (",
     );
-    qb.push_bind(first.channel_id).push(" AND m.id IN (");
     let mut sep = qb.separated(", ");
     for id in ids {
         sep.push_bind(id);
@@ -215,14 +218,14 @@ async fn load_quotes(db: &sqlx::SqlitePool, rows: &[MessageRow]) -> AppResult<Ha
                 proto::quote_text(&q.content)
             };
             let author = Author { id: q.author_id, name: q.name, display_name: q.display_name, avatar: q.avatar_key };
-            (q.id, ReplyQuote::Message { author, kind, text, edited_at: q.edited_at })
+            (q.id, (q.channel_id, ReplyQuote::Message { author, kind, text, edited_at: q.edited_at }))
         })
         .collect())
 }
 
-/// Строки сообщений одного канала → `Message` с вложениями, реакциями и цитатами (каждое — одним запросом на всю
-/// страницу). Цитаты здесь есть всегда: кому они недоступны, решает вызывающий.
-async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<Vec<Message>> {
+/// Строки сообщений → `Message` с вложениями, реакциями и цитатами (каждое — одним запросом на всю страницу). Цитата —
+/// только из канала самого сообщения; кому она недоступна, решает вызывающий.
+pub(crate) async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<Vec<Message>> {
     let mut by_msg: HashMap<i64, Vec<Attachment>> = HashMap::new();
     if !rows.is_empty() {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -261,7 +264,9 @@ async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) -> AppResult<
             created_at: r.created_at,
             edited_at: r.edited_at,
             reply_to: r.reply_to,
-            quote: r.reply_to.map(|id| quotes.get(&id).cloned().unwrap_or(ReplyQuote::Deleted)),
+            quote: r.reply_to.map(|id| {
+                quotes.get(&id).filter(|(ch, _)| *ch == r.channel_id).map_or(ReplyQuote::Deleted, |(_, q)| q.clone())
+            }),
             reply_ping: false,
         })
         .collect())

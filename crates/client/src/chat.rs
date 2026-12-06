@@ -1020,7 +1020,7 @@ impl Chat {
 
     /// Открыть сообщение канала: прокрутить к нему, а если его нет на экране — загрузить участок вокруг него.
     /// Действует только последний переход; пока ответа нет, видна прежняя лента.
-    fn jump_to(&mut self, channel: i64, id: i64) {
+    pub fn jump_to(&mut self, channel: i64, id: i64) {
         if self.live_only.contains(&channel) {
             return;
         }
@@ -2986,6 +2986,34 @@ impl Chat {
         ui.interact(hit, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     }
 
+    pub fn search_preview(&mut self, ui: &mut Ui, image: &Attachment) {
+        let p = t::p();
+        let size = vec2(120.0_f32.min(ui.available_width()), 60.0);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        self.request_image(image.id);
+        self.touch_image(image.id);
+        let radius = CornerRadius::same(kit::R_ROW);
+        ui.painter().rect_filled(rect, radius, p.surface_2);
+        match self.images.get(&image.id) {
+            Some(Img::Ready(tex)) => {
+                let src = tex.size_vec2();
+                let scale = (size.x / src.x).min(size.y / src.y).min(1.0);
+                let fit = Rect::from_center_size(rect.center(), src * scale);
+                egui::Image::new(tex).corner_radius(radius).paint_at(ui, fit);
+            }
+            Some(Img::Failed(_)) => {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, ph::IMAGE_BROKEN, t::font(16.0), p.text_muted);
+            }
+            _ => {
+                egui::Spinner::new().size(16.0).color(p.text_muted)
+                    .paint_at(ui, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)));
+            }
+        }
+    }
+
     fn attachment_view(&mut self, ui: &mut Ui, a: &Attachment) -> Option<FeedAct> {
         if !a.is_image() {
             let mut act = None;
@@ -4130,7 +4158,7 @@ fn day_label(ts: i64) -> String {
 }
 
 /// «14:05» (с днём, если не сегодня и `with_day`).
-fn time_label(ts: i64, with_day: bool) -> String {
+pub fn time_label(ts: i64, with_day: bool) -> String {
     let dt = local(ts);
     let hm = dt.format("%H:%M").to_string();
     if !with_day || dt.date_naive() == Local::now().date_naive() {
@@ -4155,7 +4183,7 @@ fn ellipsize(s: &str, max: usize) -> String {
 }
 
 /// Цвет ника автора: цвет роли; без неё на сервере — нейтральный текст (решение владельца 28.11), в ЛС — цвет аватара.
-fn nick_color(role: Option<Color32>, in_server: bool, avatar: impl FnOnce() -> Color32) -> Color32 {
+pub fn nick_color(role: Option<Color32>, in_server: bool, avatar: impl FnOnce() -> Color32) -> Color32 {
     match role {
         Some(c) => c,
         None if in_server => t::p().text,

@@ -11,6 +11,8 @@ use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use crate::search::SearchParams;
+
 #[derive(Debug, Clone)]
 pub struct ApiError {
     /// Машинный код (`bad_credentials`, `name_taken`, …) или `network`.
@@ -275,6 +277,24 @@ impl Api {
     pub async fn messages_around(&self, channel_id: i64, id: i64) -> ApiResult<Vec<Message>> {
         let path = format!("/channels/{channel_id}/messages?limit={}&around={id}", proto::limits::HISTORY_PAGE);
         self.call::<(), _>(Method::GET, &path, None).await
+    }
+
+    pub async fn search_server(&self, server_id: i64, params: &SearchParams) -> ApiResult<proto::SearchResults> {
+        self.search(&format!("/servers/{server_id}/search"), params, params.channel).await
+    }
+
+    pub async fn search_dm(&self, channel_id: i64, params: &SearchParams) -> ApiResult<proto::SearchResults> {
+        self.search(&format!("/dms/{channel_id}/search"), params, None).await
+    }
+
+    async fn search(&self, path: &str, params: &SearchParams, channel: Option<i64>) -> ApiResult<proto::SearchResults> {
+        let query = params.query(channel).into_iter().map(|(key, value)| format!("{key}={}", urlenc(&value)))
+            .collect::<Vec<_>>().join("&");
+        let resp = self.request(Method::GET, &format!("{path}?{query}")).send().await.map_err(ApiError::network)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(humanize(StatusCode::NOT_FOUND, None));
+        }
+        Self::decode(resp).await
     }
 
     pub async fn send_message(&self, channel_id: i64, req: &SendMessageRequest) -> ApiResult<Message> {
