@@ -425,6 +425,7 @@ struct Refresh {
 }
 
 pub struct Chat {
+    pub(crate) spoilers: crate::markup_ui::Spoilers,
     rt: tokio::runtime::Handle,
     ctx: egui::Context,
     api: Api,
@@ -555,6 +556,7 @@ impl Chat {
             tx,
             rx,
             logs: HashMap::new(),
+            spoilers: Default::default(),
             drafts: HashMap::new(),
             live_only: HashSet::new(),
             early: Some(HashMap::new()),
@@ -768,6 +770,7 @@ impl Chat {
         self.tx = tx;
         self.rx = rx;
         self.logs.clear();
+        self.spoilers = Default::default();
         self.drafts.clear();
         self.live_only.clear();
         self.early = Some(HashMap::new());
@@ -2277,7 +2280,7 @@ impl Chat {
             .show_separator_line(false)
             .frame(Frame::new().inner_margin(Margin { left: 24, right: 24, top: 6, bottom: 18 }))
             .show(ui, |ui| {
-                // мерить содержимое, а не ui.min_rect(): у панели с exact_size он не меньше прошлой высоты — поле не сжималось после картинок
+                // Мерим содержимое отдельно от панели: её min_rect сохраняет прошлую высоту.
                 let top = ui.cursor().top();
                 ui.scope(|ui| self.ui_composer(ui, ch, composer_id, modal, people)).response.rect.bottom() - top
             });
@@ -2473,7 +2476,7 @@ impl Chat {
                     }
                 }
                 for o in &outbox {
-                    if let Some(a) = outgoing_row(ui, o) {
+                    if let Some(a) = outgoing_row(ui, o, &mut self.spoilers) {
                         act = a;
                     }
                 }
@@ -2665,15 +2668,16 @@ impl Chat {
                     act = Some(FeedAct::Jump(orig));
                 }
                 let sticker = m.sticker.as_deref().and_then(crate::reactions::sticker_cat);
-                let mark = m.edited_at.map(|at| move |ui: &mut Ui| edited_mark(ui, m.id, at));
                 if editing {
                     if let Some(a) = self.edit_box(ui, m.id) {
                         act = Some(a);
                     }
-                } else if !m.content.is_empty() && !(sticker.is_some() && crate::reactions::is_fallback(&m.content)) {
-                    crate::emoji::paint::label_then(ui, &m.content, t::font(15.0), t::p().text, true, mark);
-                } else if let Some(mark) = mark {
-                    mark(ui);
+                } else {
+                    let text = if sticker.is_some() && crate::reactions::is_fallback(&m.content) { "" } else { &m.content };
+                    if !text.is_empty() || m.edited_at.is_some() {
+                        let click = crate::markup_ui::message(ui, m.id, text, t::font(15.0), t::p().text, &self.spoilers, &[], true, m.edited_at);
+                        message_click(&mut self.spoilers, m.id, click);
+                    }
                 }
                 if let Some(cat) = sticker {
                     let (r, _) = ui.allocate_exact_size(vec2(STICKER, STICKER), Sense::hover());
@@ -2886,10 +2890,12 @@ impl Chat {
         }
         let text_c = if e.saving { t::p().text_muted } else { t::p().text };
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-            let job = ui.ctx().fonts_mut(|f| {
-                crate::emoji::paint::edit_job(buf.as_str(), t::font(15.0), text_c, wrap, |s| f.layout_no_wrap(s.to_string(), t::font(15.0), text_c).size().x)
-            });
-            ui.ctx().fonts_mut(|f| f.layout_job(job))
+            ui.ctx().fonts_mut(|f| {
+                let job = crate::markup_ui::edit_job(buf.as_str(), t::font(15.0), text_c, wrap, |s, font| {
+                    f.layout_no_wrap(s.to_string(), font.clone(), text_c).size().x
+                });
+                f.layout_job(job)
+            })
         };
         let border = if ui.memory(|m| m.has_focus(id)) { t::p().accent.gamma_multiply(0.7) } else { t::p().border };
         let frame = Frame::new().fill(t::p().surface_2).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(kit::R_ROW)).inner_margin(Margin::symmetric(8, 4));
@@ -2905,7 +2911,7 @@ impl Chat {
                 .margin(Margin::symmetric(4, 6))
                 .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
             let out = edit.show(ui);
-            crate::emoji::paint::overlay(ui.painter(), &out.galley, out.galley_pos, &t::font(15.0), crate::emoji::paint::EDIT_EMOJI_W - 2.0);
+            crate::emoji::paint::overlay(ui.painter(), &out.galley, out.galley_pos, crate::emoji::paint::EDIT_EMOJI_W - 2.0);
         });
         if let Some(error) = &e.error {
             ui.label(RichText::new(format!("{}  {error}", ph::WARNING_CIRCLE)).size(13.0).color(t::p().danger_text));
@@ -2980,7 +2986,7 @@ impl Chat {
         };
         let used = name_w + 7.0;
         let text_color = if hovered { t::p().text } else { t::p().text_muted };
-        let text_w = crate::emoji::paint::line(p, pos2(x + used, y), &label, t::font(13.0), text_color, max - used);
+        let text_w = crate::markup_ui::line(p, pos2(x + used, y), &label, t::font(13.0), text_color, max - used);
         // нажимается только нарисованное, а не вся строка
         let hit = Rect::from_min_max(row.min, pos2((x + used + text_w).min(row.right()), row.bottom()));
         ui.interact(hit, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -3278,10 +3284,12 @@ impl Chat {
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt);
                     let text_c = t::p().text;
                     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                        let job = ui.ctx().fonts_mut(|f| {
-                            crate::emoji::paint::edit_job(buf.as_str(), t::font(15.0), text_c, wrap, |s| f.layout_no_wrap(s.to_string(), t::font(15.0), text_c).size().x)
-                        });
-                        ui.ctx().fonts_mut(|f| f.layout_job(job))
+                        ui.ctx().fonts_mut(|f| {
+                            let job = crate::markup_ui::edit_job(buf.as_str(), t::font(15.0), text_c, wrap, |s, font| {
+                                f.layout_no_wrap(s.to_string(), font.clone(), text_c).size().x
+                            });
+                            f.layout_job(job)
+                        })
                     };
                     let edit = TextEdit::multiline(&mut d.text)
                         .layouter(&mut layouter)
@@ -3293,9 +3301,22 @@ impl Chat {
                         .margin(Margin::symmetric(4, 6))
                         .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .hint_text(RichText::new(if crate::dms::is_dm(ch) { format!("Написать {}", ch.name) } else { format!("Написать в #{}", ch.name) }).color(t::p().text_muted));
-                    egui::ScrollArea::vertical().id_salt(("composer-scroll", ch.id)).max_height(200.0).min_scrolled_height(0.0).max_width(w).show(ui, |ui| {
-                        let out = edit.show(ui);
-                        crate::emoji::paint::overlay(ui.painter(), &out.galley, out.galley_pos, &t::font(15.0), crate::emoji::paint::EDIT_EMOJI_W - 2.0);
+                    // Вертикальная раскладка позволяет области сжаться по высоте текста.
+                    ui.vertical(|ui| {
+                        let max_height = 200.0;
+                        // При замере панели область прокрутки может вырасти до лимита.
+                        egui::ScrollArea::vertical()
+                            .id_salt(("composer-scroll", ch.id))
+                            .max_height(max_height)
+                            .min_scrolled_height(max_height)
+                            .max_width(w)
+                            .show(ui, |ui| {
+                                // Минимальная высота строки ввода совпадает с высотой кнопок.
+                                ui.horizontal(|ui| {
+                                    let out = edit.show(ui);
+                                    crate::emoji::paint::overlay(ui.painter(), &out.galley, out.galley_pos, crate::emoji::paint::EDIT_EMOJI_W - 2.0);
+                                });
+                            });
                     });
                     // иначе egui по Esc снимет с поля фокус ещё до кода выше (остальное — как ставит само поле)
                     if d.reply.is_some() && !modal {
@@ -3593,11 +3614,16 @@ enum FeedAct {
     Delete { mid: i64, confirm: bool },
 }
 
-/// Пометка «(изменено)»; время правки — при наведении.
-fn edited_mark(ui: &mut Ui, mid: i64, at: i64) {
-    let label = egui::Label::new(RichText::new(" (изменено)").size(11.0).color(t::p().text_faint)).selectable(false);
-    let rect = ui.add(label).rect;
-    ui.interact(rect, Id::new(("edited", mid)), Sense::hover()).on_hover_text(format!("Изменено {}", local(at).format("%d.%m.%Y %H:%M")));
+pub(crate) fn edited_tooltip(at: i64) -> String {
+    format!("Изменено {}", local(at).format("%d.%m.%Y %H:%M"))
+}
+
+pub(crate) fn message_click(spoilers: &mut crate::markup_ui::Spoilers, id: i64, click: Option<crate::markup_ui::Click>) {
+    match click {
+        Some(crate::markup_ui::Click::Spoiler(i)) => spoilers.toggle(id, i),
+        Some(crate::markup_ui::Click::Link(url)) => crate::desktop::open_url(&url),
+        None => {}
+    }
 }
 
 /// Высота строки цитаты.
@@ -3626,7 +3652,7 @@ fn ui_composer_locked(ui: &mut Ui) {
 /// Что показать в окне «Удалить сообщение?».
 fn delete_preview(m: &Message) -> String {
     if !m.content.is_empty() && m.sticker.is_none() {
-        ellipsize(&m.content, 160)
+        ellipsize(&crate::markup::plain(&m.content), 160)
     } else if m.sticker.is_some() {
         "Стикер".into()
     } else if !m.attachments.is_empty() {
@@ -3710,7 +3736,7 @@ fn to_latest_button(ui: &Ui, feed: Rect) -> bool {
         .inner
 }
 
-fn outgoing_row(ui: &mut Ui, o: &Outgoing) -> Option<FeedAct> {
+fn outgoing_row(ui: &mut Ui, o: &Outgoing, spoilers: &mut crate::markup_ui::Spoilers) -> Option<FeedAct> {
     let mut act = None;
     ui.add_space(4.0);
     ui.horizontal_top(|ui| {
@@ -3722,7 +3748,10 @@ fn outgoing_row(ui: &mut Ui, o: &Outgoing) -> Option<FeedAct> {
                 ui.add(egui::Label::new(RichText::new(text).size(12.5).color(t::p().text_muted)).truncate());
             }
             if !o.content.is_empty() {
-                crate::emoji::paint::label(ui, &o.content, t::font(15.0), t::p().text_muted, false);
+                // Локальные id начинаются с 1, серверные id положительны.
+                let id = (o.local as i64).wrapping_neg();
+                let click = crate::markup_ui::message(ui, id, &o.content, t::font(15.0), t::p().text_muted, spoilers, &[], false, None);
+                message_click(spoilers, id, click);
             }
             if !o.images.is_empty() {
                 ui.horizontal(|ui| {
@@ -4235,6 +4264,13 @@ mod tests {
     }
 
     #[test]
+    fn delete_preview_strips_markup_and_hides_spoilers_before_truncation() {
+        let mut m = msg(1);
+        m.content = format!("**Да** ||{}|| *после*\n`код`", "секрет ".repeat(40));
+        assert_eq!(delete_preview(&m), "Да [спойлер] после\nкод");
+    }
+
+    #[test]
     fn merge_keeps_order_and_dedups() {
         let mut v = vec![msg(2), msg(5)];
         merge(&mut v, vec![msg(7), msg(1), msg(5), msg(3)]);
@@ -4367,6 +4403,10 @@ mod tests {
 
         /// Кадр; возвращает, досталось ли нажатие `key` окну (оно рисуется после чата).
         fn frame(&mut self, key: Option<Key>) -> bool {
+            self.draw(key).0
+        }
+
+        fn draw(&mut self, key: Option<Key>) -> (bool, egui::FullOutput) {
             let mods = self.mods;
             let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods };
             let input = egui::RawInput {
@@ -4396,7 +4436,7 @@ mod tests {
                 }
             });
             out.textures_delta.clear(); // рисовать нечем
-            left
+            (left, out)
         }
 
         fn frames(&mut self) {
@@ -4416,6 +4456,61 @@ mod tests {
         fn sent(&self) -> usize {
             self.chat.logs[&1].outbox.len()
         }
+    }
+
+    #[test]
+    fn composer_grows_scrolls_and_shrinks() {
+        let short = "черновик";
+        let mut s = OnScreen::new(short, false);
+        s.size = vec2(660.0, 560.0);
+        s.frames();
+        assert_eq!(s.chat.composer_h, 72.0);
+
+        let painted_draft = |s: &mut OnScreen| {
+            let (_, out) = s.draw(None);
+            out.shapes.into_iter().find_map(|shape| match shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == s.draft() => Some((text, shape.clip_rect)),
+                _ => None,
+            }).unwrap_or_else(|| panic!("черновик длиной {} не нарисован, высота панели {}", s.draft().len(), s.chat.composer_h))
+        };
+        let draft = "A long draft to compare the soft wrap and bottom panel. ".repeat(2);
+        s.chat.drafts.get_mut(&1).unwrap().text = draft;
+        for _ in 0..3 {
+            s.frame(None);
+        }
+        let (text, clip) = painted_draft(&mut s);
+        assert_eq!(text.galley.rows.len(), 2);
+        let bottom = text.pos.y + text.galley.rows.last().unwrap().rect().bottom();
+        assert!(bottom <= clip.bottom(), "низ второй строки {bottom}, граница {}", clip.bottom());
+        assert!(s.chat.composer_h > 72.0);
+
+        s.chat.drafts.get_mut(&1).unwrap().text = "Длинный черновик\n".repeat(19) + "Последняя строка";
+        let id = Id::new(("composer", 1i64));
+        s.chat.ctx.memory_mut(|m| m.request_focus(id));
+        let mut state = egui::text_edit::TextEditState::load(&s.chat.ctx, id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+        state.store(&s.chat.ctx, id);
+        s.mods = Modifiers::CTRL | Modifiers::COMMAND;
+        s.frame(Some(Key::End));
+        s.mods = Modifiers::NONE;
+        // Даём штатной анимации прокрутки закончиться.
+        for _ in 0..24 {
+            s.frame(None);
+        }
+        let (text, clip) = painted_draft(&mut s);
+        assert_eq!(text.galley.rows.len(), 20);
+        assert_eq!(clip.height(), 200.0);
+        assert!(text.pos.y < clip.top(), "верх черновика прокручен");
+        let state = egui::text_edit::TextEditState::load(&s.chat.ctx, id).unwrap();
+        let cursor = state.cursor.char_range().unwrap().primary;
+        assert_eq!(cursor.index, text.galley.end().index);
+        let cursor_rect = text.galley.pos_from_cursor(cursor).translate(text.pos.to_vec2());
+        assert!(clip.contains_rect(cursor_rect), "курсор {cursor_rect:?} вне области {clip:?}");
+
+        s.chat.drafts.get_mut(&1).unwrap().text = short.into();
+        s.frames();
+        assert_eq!(s.chat.composer_h, 72.0);
+        painted_draft(&mut s);
     }
 
     #[test]

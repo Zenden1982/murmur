@@ -70,7 +70,8 @@ pub fn title(who: &str, channel: Option<&str>, reply: bool) -> String {
 
 /// Короткий текст сообщения для toast.
 pub fn preview(m: &Message) -> String {
-    let t: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = crate::markup::plain(&m.content);
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let t = if t.is_empty() {
         if m.sticker.is_some() {
             "Стикер".to_string()
@@ -327,6 +328,19 @@ mod tests {
             "id": 1, "channel_id": 2, "author": {"id": 3, "name": "x"}, "content": text, "created_at": 0
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn preview_strips_markup_and_hides_spoilers() {
+        assert_eq!(preview(&msg("Ок ||секрет||")), "Ок [спойлер]");
+        assert_eq!(preview(&msg("**Да**\n||секрет\nещё||  *после*")), "Да [спойлер] после");
+    }
+
+    #[test]
+    fn preview_truncates_plain_text_at_120_characters() {
+        let prefix = "я".repeat(120);
+        assert_eq!(preview(&msg(&format!("**{prefix}**"))), prefix);
+        assert_eq!(preview(&msg(&format!("**{prefix}** ||секрет||"))), format!("{prefix}…"));
     }
 
     #[test]

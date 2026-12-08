@@ -33,6 +33,8 @@ mod gate;
 mod kit;
 mod layers;
 mod legacy;
+mod markup;
+mod markup_ui;
 mod members_ui;
 mod link;
 mod metrics;

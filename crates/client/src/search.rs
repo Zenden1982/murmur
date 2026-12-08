@@ -7,7 +7,7 @@ use egui_phosphor::regular as ph;
 use proto::{Channel, Message, PublicUser, SearchResults, limits};
 
 use crate::api::{Api, ApiResult};
-use crate::{chat::Chat, kit, model::Model, people::People, theme as t};
+use crate::{chat::Chat, kit, markup, markup_ui, model::Model, people::People, theme as t};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Has {
@@ -995,6 +995,24 @@ fn result_card(
     selected: bool,
     cx: &mut CardContext<'_>,
 ) -> bool {
+    // Регистрируем фон под кнопкой и текстом, чтобы они получали клик первыми.
+    let card = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+        result_card_body(ui, msg, channel, terms, selected, cx)
+    });
+    let (go, click) = card.inner;
+    let jump = should_jump(go || card.response.clicked(), click.as_ref());
+    crate::chat::message_click(&mut cx.chat.spoilers, msg.id, click);
+    jump
+}
+
+fn result_card_body(
+    ui: &mut Ui,
+    msg: &Message,
+    channel: &str,
+    terms: &[String],
+    selected: bool,
+    cx: &mut CardContext<'_>,
+) -> (bool, Option<markup_ui::Click>) {
     let p = t::p();
     let mut frame = egui::Frame::new()
         .fill(p.bg)
@@ -1047,70 +1065,68 @@ fn result_card(
             .inner
         })
         .inner;
-    ui_content.horizontal_top(|ui| {
-        let author = cx.people.resolve(crate::people::from_author(&msg.author));
-        let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-        cx.people
-            .paint(ui.painter(), rect.center(), 15.0, &author, 0.0, false);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = kit::GAP / 3.0;
-            let (role, in_server) = match cx.scope {
-                Scope::Server(id) => (cx.model.name_color(id, author.id), true),
-                Scope::Dm(_) => (None, false),
-            };
-            let color = crate::chat::nick_color(role, in_server, || t::avatar_color(&author.name));
-            ui.add(
-                egui::Label::new(
-                    RichText::new(author.shown_name())
-                        .font(t::semibold(13.5))
-                        .color(color),
-                )
-                .truncate(),
-            );
-            if !msg.content.is_empty() {
+    let (click, text_clicked) = ui_content
+        .horizontal_top(|ui| {
+            let author = cx.people.resolve(crate::people::from_author(&msg.author));
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
+            cx.people
+                .paint(ui.painter(), rect.center(), 15.0, &author, 0.0, false);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = kit::GAP / 3.0;
+                let (role, in_server) = match cx.scope {
+                    Scope::Server(id) => (cx.model.name_color(id, author.id), true),
+                    Scope::Dm(_) => (None, false),
+                };
+                let color =
+                    crate::chat::nick_color(role, in_server, || t::avatar_color(&author.name));
                 ui.add(
-                    egui::Label::new(highlighted_text(&msg.content, terms))
-                        .wrap()
-                        .selectable(false),
+                    egui::Label::new(
+                        RichText::new(author.shown_name())
+                            .font(t::semibold(13.5))
+                            .color(color),
+                    )
+                    .truncate(),
                 );
-            }
-            if let Some(img) = msg.attachments.iter().find(|a| a.is_image()) {
-                cx.chat.search_preview(ui, img);
-            }
-        });
-    });
+                let click = if msg.content.is_empty() {
+                    (None, false)
+                } else {
+                    markup_ui::message_with_click(
+                        ui,
+                        msg.id,
+                        &msg.content,
+                        t::font(13.5),
+                        p.text,
+                        &cx.chat.spoilers,
+                        &message_marks(&msg.content, terms),
+                        false,
+                        None,
+                    )
+                };
+                if let Some(img) = msg.attachments.iter().find(|a| a.is_image()) {
+                    cx.chat.search_preview(ui, img);
+                }
+                click
+            })
+            .inner
+        })
+        .inner;
     let response = frame
         .allocate_space(ui)
-        .interact(egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.hovered() && !selected {
+    if response.contains_pointer() && !selected {
         frame.frame.stroke.color = p.border_strong;
     }
     frame.paint(ui);
-    go || response.clicked()
+    (go || text_clicked, click)
 }
 
-fn highlighted_text(text: &str, terms: &[String]) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let normal = egui::TextFormat::simple(t::font(13.5), t::p().text);
-    let marked = egui::TextFormat {
-        background: t::p().accent_soft,
-        ..normal.clone()
-    };
-    let bytes: Vec<_> = text
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([text.len()])
-        .collect();
-    let mut from = 0;
-    for range in highlight(text, terms) {
-        let (start, end) = (bytes[range.start], bytes[range.end]);
-        job.append(&text[from..start], 0.0, normal.clone());
-        job.append(&text[start..end], 0.0, marked.clone());
-        from = end;
-    }
-    job.append(&text[from..], 0.0, normal);
-    job
+fn should_jump(card_clicked: bool, click: Option<&markup_ui::Click>) -> bool {
+    card_clicked && click.is_none()
+}
+
+fn message_marks(src: &str, terms: &[String]) -> Vec<Range<usize>> {
+    let visible = markup::visible(src, &markup::parse(src));
+    highlight(&visible, terms)
 }
 
 fn pagination(ui: &mut Ui, page: u32, pages: u32) -> Option<u32> {
@@ -1273,6 +1289,107 @@ mod tests {
             vec![1..6]
         );
         assert!(highlight("мимо", &["стрим".into()]).is_empty());
+    }
+
+    #[test]
+    fn message_marks_use_visible_character_offsets() {
+        assert_eq!(
+            message_marks("**Стрима** ||стрим||", &["стрим".into()]),
+            vec![0..5, 7..12],
+        );
+    }
+
+    #[test]
+    fn only_ordinary_card_clicks_jump_to_the_message() {
+        assert!(!should_jump(true, Some(&markup_ui::Click::Spoiler(0))));
+        assert!(!should_jump(
+            true,
+            Some(&markup_ui::Click::Link("https://example.com".into())),
+        ));
+        assert!(should_jump(true, None));
+        assert!(!should_jump(false, None));
+    }
+
+    #[test]
+    fn result_card_gives_the_spoiler_priority_over_the_card_click() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        t::install_for_test(&ctx);
+        let api = Api::new("http://127.0.0.1:1", None);
+        let people = People::new(rt.handle().clone(), ctx.clone(), api.clone());
+        let mut chat = Chat::new(rt.handle().clone(), ctx.clone(), api);
+        let model = Model::default();
+        let msg = serde_json::from_value(serde_json::json!({
+            "id": 8, "channel_id": 3, "author": {"id": 2, "name": "Петя"},
+            "content": "**Текст** ||секрет||", "created_at": 1,
+        }))
+        .unwrap();
+        let mut render = |events| {
+            let mut jump = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(380.0, 180.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    jump = result_card(
+                        ui,
+                        &msg,
+                        "Канал",
+                        &[],
+                        false,
+                        &mut CardContext {
+                            scope: Scope::Dm(3),
+                            model: &model,
+                            people: &people,
+                            chat: &mut chat,
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            (output, jump, chat.spoilers.is_open(8, 0))
+        };
+        let (output, _, _) = render(vec![]);
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Текст секрет" => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let row = &text.galley.rows[0];
+        let pos_at = |index: usize| {
+            let glyph = &row.glyphs[index];
+            text.pos
+                + row.pos.to_vec2()
+                + vec2(glyph.pos.x + glyph.advance_width / 2.0, row.height() / 2.0)
+        };
+        let mut click_at = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(pos), button(true)]);
+            let (_, jump, open) = render(vec![button(false)]);
+            (jump, open)
+        };
+        assert_eq!(click_at(pos_at(7)), (false, true));
+        assert_eq!(click_at(pos_at(0)), (true, true));
+        // Фон карточки вне текста — тоже переход.
+        assert_eq!(click_at(pos_at(11) + vec2(80.0, 0.0)), (true, true));
     }
 
     #[test]
