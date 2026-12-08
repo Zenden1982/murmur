@@ -16,6 +16,9 @@ const COLS: usize = 3;
 /// Сколько байт кадров анимированных превью держим (RGBA); одно превью — не больше четверти.
 const ANIM_BUDGET: usize = 48 * 1024 * 1024;
 
+/// Сколько байт готовых миниатюр сетки держим (RGBA); показанные в кадре не вытесняются.
+const THUMB_BUDGET: usize = 32 * 1024 * 1024;
+
 enum Ev {
     Page { epoch: u64, page: u32, res: Result<GifPage, String> },
     Thumb { url: String, res: Result<ColorImage, String> },
@@ -56,6 +59,8 @@ pub struct GifPicker {
     loading: bool,
     error: Option<String>,
     thumbs: HashMap<String, Thumb>,
+    /// LRU готовых миниатюр по байтам (ключ — адрес превью).
+    thumb_lru: crate::anim_img::Lru,
     /// Анимированные превью видимых ячеек (ключ — адрес@размер).
     anims: HashMap<String, Anim>,
     anim_lru: crate::anim_img::Lru,
@@ -84,6 +89,7 @@ impl GifPicker {
             loading: false,
             error: None,
             thumbs: HashMap::new(),
+            thumb_lru: crate::anim_img::Lru::new(THUMB_BUDGET),
             anims: HashMap::new(),
             anim_lru: crate::anim_img::Lru::new(ANIM_BUDGET),
             animate: true,
@@ -111,6 +117,7 @@ impl GifPicker {
         self.loading = false;
         self.error = None;
         self.thumbs.clear();
+        self.thumb_lru.clear();
         self.anims.clear();
         self.anim_lru.clear();
         self.epoch += 1;
@@ -129,7 +136,19 @@ impl GifPicker {
         });
     }
 
+    /// Отметить показ готовой миниатюры в кадре `frame`; давние сверх бюджета выгружаются,
+    /// показанные в этом или прошлом кадре не трогаются (они на экране).
+    fn touch_thumb(&mut self, url: &str, frame: u64) {
+        let Some(Thumb::Ready(tex)) = self.thumbs.get(url) else { return };
+        let bytes = tex.byte_size();
+        for gone in self.thumb_lru.touch_at(url, bytes, frame) {
+            self.thumbs.remove(&gone);
+        }
+    }
+
     fn request_thumb(&mut self, url: &str) {
+        // Видимая ячейка отмечается каждый кадр — тогда LRU её не вытеснит.
+        self.touch_thumb(url, self.ctx.cumulative_frame_nr());
         if self.thumbs.contains_key(url) {
             return;
         }
@@ -219,7 +238,9 @@ impl GifPicker {
                         Ok(ci) => Thumb::Ready(self.ctx.load_texture(format!("gif-{url}"), ci, TextureOptions::LINEAR)),
                         Err(_) => Thumb::Failed,
                     };
-                    self.thumbs.insert(url, th);
+                    self.thumbs.insert(url.clone(), th);
+                    // сразу в LRU: если ячейку прокрутили до прихода картинки, она тоже под бюджетом
+                    self.touch_thumb(&url, self.ctx.cumulative_frame_nr());
                 }
                 Ev::Anim { key, res } => {
                     let a = match res {
@@ -382,5 +403,58 @@ impl GifPicker {
             self.fetch(next);
         }
         picked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Color32;
+
+    fn picker() -> (tokio::runtime::Runtime, GifPicker) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        (rt, GifPicker::new(handle, egui::Context::default(), Api::new("http://127.0.0.1:9", None)))
+    }
+
+    /// Миниатюра `url` (4 МБ RGBA) пришла с сервера и показана в кадре `frame`.
+    fn arrived(p: &mut GifPicker, url: &str, frame: u64) {
+        p.tx.send(Ev::Thumb { url: url.into(), res: Ok(ColorImage::filled([1024, 1024], Color32::RED)) }).unwrap();
+        p.poll();
+        p.touch_thumb(url, frame);
+    }
+
+    /// Суммарный размер готовых миниатюр.
+    fn ready_bytes(p: &GifPicker) -> usize {
+        p.thumbs.values().map(|t| match t { Thumb::Ready(t) => t.byte_size(), _ => 0 }).sum()
+    }
+
+    /// N миниатюр сверх бюджета: сумма ≤ бюджета, последняя показанная на месте, давние выгружены.
+    #[test]
+    fn thumb_budget_evicts_oldest() {
+        let (_rt, mut p) = picker();
+        for i in 1..=10 {
+            arrived(&mut p, &format!("gif-{i}"), i);
+        }
+        assert!(ready_bytes(&p) <= THUMB_BUDGET);
+        assert!(matches!(p.thumbs.get("gif-10"), Some(Thumb::Ready(_))));
+        assert!(p.thumbs.get("gif-1").is_none());
+        assert!(p.thumbs.get("gif-2").is_none());
+    }
+
+    /// Показанные в одном кадре не вытесняются, даже когда сумма сверх бюджета;
+    /// когда показы уходят в прошлое, вытеснение возобновляется.
+    #[test]
+    fn thumbs_shown_in_frame_stay() {
+        let (_rt, mut p) = picker();
+        for i in 1..=9 {
+            arrived(&mut p, &format!("gif-{i}"), 20);
+        }
+        assert_eq!(p.thumbs.len(), 9);
+        assert!(ready_bytes(&p) > THUMB_BUDGET);
+        arrived(&mut p, "gif-10", 40);
+        assert!(ready_bytes(&p) <= THUMB_BUDGET);
+        assert!(matches!(p.thumbs.get("gif-10"), Some(Thumb::Ready(_))));
+        assert!(p.thumbs.get("gif-1").is_none());
     }
 }

@@ -341,7 +341,7 @@ impl VoiceHandle {
     }
 
     pub fn snapshot(&self) -> VoiceState {
-        self.state.lock().unwrap().clone()
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
@@ -627,7 +627,7 @@ impl Engine {
     }
 
     fn set(&self, f: impl FnOnce(&mut VoiceState)) {
-        f(&mut self.state.lock().unwrap());
+        f(&mut self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         (self.repaint)();
     }
 
@@ -679,7 +679,7 @@ impl Engine {
                 audio.playout_devices().map(|d| Device { id: d.id.as_str().to_string(), name: d.name }).collect();
             log::info!("устройства: {} входов, {} выходов за {} мс", inputs.len(), outputs.len(), t0.elapsed().as_millis());
             {
-                let mut s = state.lock().unwrap();
+                let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.inputs = inputs;
                 s.outputs = outputs;
             }
@@ -1115,7 +1115,7 @@ impl Engine {
     /// Уходим из звонка в ЛС (выход или переход в другой канал) — сказать серверу сразу: отменить/отклонить звонок,
     /// не дожидаясь вебхука LiveKit.
     fn hang_up_dm(&self, next: Option<&Channel>) {
-        let cur = self.state.lock().unwrap().channel.clone();
+        let cur = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.clone();
         if let Some(cur) = cur
             && crate::dms::is_dm(&cur)
             && next.is_none_or(|n| n.id != cur.id)
@@ -1295,7 +1295,7 @@ impl Engine {
     }
 
     fn lost_connection(&mut self, why: &str) {
-        let ch = self.state.lock().unwrap().channel.clone();
+        let ch = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.clone();
         log::warn!("связь с комнатой потеряна: {why}");
         match ch {
             Some(ch) => self.schedule_rejoin(ch, 0),
@@ -1832,7 +1832,7 @@ impl Engine {
         let (state, repaint) = (self.state.clone(), self.repaint.clone());
         let _ = std::thread::Builder::new().name("murmur-cameras".into()).spawn(move || {
             let list: Vec<Device> = capture_win::camera::list_cameras().into_iter().map(|c| Device { id: c.id, name: c.name }).collect();
-            state.lock().unwrap().cameras = list;
+            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cameras = list;
             repaint();
         });
     }
@@ -2042,7 +2042,7 @@ impl Engine {
     /// Сообщить зрителям, на паузе ли картинка своей трансляции (только при смене; пока пауза — повторять).
     async fn send_stream_state(&mut self) {
         let pause = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.stream.as_ref().and_then(|i| {
                 if i.minimized {
                     Some(StreamPause::Minimized)
@@ -2402,7 +2402,7 @@ impl Engine {
         let draw = self.rc.draw_views();
         let notice = self.rc.notice.as_ref().map(|(t, _)| t.clone());
         let (changed, new_ask) = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 s.rc_host != host || s.rc_guest != guest || s.rc_pointers != ptrs || s.rc_draw != draw || s.rc_notice != notice,
                 host.pending.len() > s.rc_host.pending.len(),
@@ -2495,7 +2495,7 @@ impl Engine {
     /// Замер приёма просматриваемых трансляций → авто-выбор слоя.
     fn update_layers(&mut self, stats: &[&RtcStats]) {
         let now = Instant::now();
-        let paused: HashSet<String> = self.state.lock().unwrap().stream_paused.keys().cloned().collect();
+        let paused: HashSet<String> = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stream_paused.keys().cloned().collect();
         // Первые секунды после подписки (SFU начинает пересылку с ключевого кадра) — всплеск потерь, не про сеть.
         let recv: Vec<(String, String, bool)> = self
             .recv

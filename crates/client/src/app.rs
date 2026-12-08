@@ -2242,7 +2242,7 @@ impl App {
                 && vs.rc_host.controller.is_some()
                 && !DONE.load(Ordering::Relaxed)
             {
-                let mut s = SINCE.lock().unwrap();
+                let mut s = SINCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let at = *s.get_or_insert_with(Instant::now);
                 if at.elapsed() >= Duration::from_secs(secs) {
                     DONE.store(true, Ordering::Relaxed);
@@ -2250,7 +2250,7 @@ impl App {
                 }
             }
         }
-        let mut st = STATE.lock().unwrap();
+        let mut st = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Ok(a) = std::env::var("MURMUR_RC_ASK")
             && st.is_none()
             && let Some(w) = vs.watching.first()
@@ -2297,7 +2297,7 @@ impl App {
         if std::env::var_os("MURMUR_AUTOWATCH").is_none() || vs.conn != Conn::Connected {
             return;
         }
-        let mut asked = ASKED.lock().unwrap();
+        let mut asked = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for p in vs.peers.iter().filter(|p| p.streaming && !p.is_local) {
             if !asked.contains(&p.identity) {
                 asked.push(p.identity.clone());
@@ -2326,7 +2326,7 @@ impl App {
         // MURMUR_AUTOMAX=1 — сначала развернуть окно, полный экран — через 2 с (как у пользователя: из развёрнутого).
         static MAXED: Mutex<Option<Instant>> = Mutex::new(None);
         if std::env::var_os("MURMUR_AUTOMAX").is_some() {
-            let mut m = MAXED.lock().unwrap();
+            let mut m = MAXED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if m.is_none() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                 *m = Some(Instant::now());
@@ -2351,7 +2351,7 @@ impl App {
     fn demo_frames(&mut self, ui: &Ui, vs: &VoiceState) {
         use std::sync::Mutex;
         static AT: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut at = AT.lock().unwrap();
+        let mut at = AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if at.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -4075,7 +4075,7 @@ impl App {
             return;
         }
         use crate::metrics::{Dir, Path};
-        let m = self.voice.state.lock().unwrap().metrics.clone();
+        let m = self.voice.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).metrics.clone();
         let mono = |s: String, c: Color32| RichText::new(s).monospace().size(12.0).color(c);
         let loss_color = |p: Option<f64>| match p {
             Some(p) if p >= 5.0 => t::p().danger,

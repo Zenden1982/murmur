@@ -74,6 +74,37 @@ struct Drawing {
 
 type SurfaceFactory = Box<dyn Fn() -> Option<Box<dyn DrawSurface>> + Send>;
 
+/// Хуки ввода (у стримера — пауза «друг главнее» и Ctrl+Alt+Пробел, у управляющего — перехват клавиш).
+trait InputHooks: Send {
+    fn set_host_watch(&self, on: bool);
+    fn set_guest_capture(&self, on: bool, ptt_vk: u32);
+}
+
+impl InputHooks for Hooks {
+    fn set_host_watch(&self, on: bool) {
+        Hooks::set_host_watch(self, on);
+    }
+    fn set_guest_capture(&self, on: bool, ptt_vk: u32) {
+        Hooks::set_guest_capture(self, on, ptt_vk);
+    }
+}
+
+/// Запуск хуков; `None` — не встали.
+type HooksFactory = Box<dyn Fn(UnboundedSender<HookEvent>) -> Option<Box<dyn InputHooks>> + Send>;
+
+/// Тесты: хуки «встали», но ничего не делают.
+#[cfg(test)]
+struct NoopHooks;
+
+#[cfg(test)]
+impl InputHooks for NoopHooks {
+    fn set_host_watch(&self, _: bool) {}
+    fn set_guest_capture(&self, _: bool, _: u32) {}
+}
+
+/// Хуки не встали — управление (уровень Control) не выдаётся.
+const NO_HOOKS: &str = "Перехват ввода недоступен — управление не выдано";
+
 pub fn is_rc_topic(topic: Option<&str>) -> bool {
     matches!(topic, Some(proto::TOPIC_RC | proto::TOPIC_PTR | proto::TOPIC_IN | proto::TOPIC_DRAW))
 }
@@ -149,7 +180,10 @@ pub struct RcEngine {
     /// Что мы зажали у стримера, которым управляем.
     guest_held: Held,
     injector: Box<dyn Injector>,
-    hooks: Option<Hooks>,
+    hooks: Option<Box<dyn InputHooks>>,
+    /// Хуки не встали — до следующей нужды в них не повторяем (повтор — только при выдаче управления).
+    hooks_failed: bool,
+    start_hooks: HooksFactory,
     hook_tx: UnboundedSender<HookEvent>,
     overlay: Option<Overlay>,
     overlay_failed: bool,
@@ -201,7 +235,7 @@ impl RcEngine {
     #[cfg(test)]
     fn headless(injector: Box<dyn Injector>, make_surface: SurfaceFactory) -> Self {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        Self { injector, headless: true, ..Self::with_surface(tx, make_surface) }
+        Self { injector, headless: true, start_hooks: Box::new(|_| Some(Box::new(NoopHooks))), ..Self::with_surface(tx, make_surface) }
     }
 
     #[cfg(test)]
@@ -237,6 +271,8 @@ impl RcEngine {
             guest_held: Held::default(),
             injector: inject::injector(),
             hooks: None,
+            hooks_failed: false,
+            start_hooks: Box::new(|tx| Hooks::start(tx).map(|h| Box::new(h) as Box<dyn InputHooks>)),
             hook_tx,
             overlay: None,
             overlay_failed: false,
@@ -313,6 +349,13 @@ impl RcEngine {
 
     pub fn respond(&mut self, who: &str, grant: Option<Level>, viewers: &HashSet<String>) -> Vec<Outgoing> {
         let now = self.now();
+        // без хуков нет паузы «друг главнее» и Ctrl+Alt+Пробел: управление не выдаём (указке они не нужны)
+        if grant.is_some_and(|l| l >= Level::Control) && !self.ensure_hooks() {
+            log::warn!("управление: хуки ввода не встали — запрос {who} отклонён");
+            self.note(NO_HOOKS);
+            let outs = self.host.respond(who, None, Session::random(), now);
+            return self.run_host(outs, viewers);
+        }
         if grant.is_some() {
             // слой — до ответа: в Grant сказано, можно ли рисовать
             if self.surface.is_none() {
@@ -517,6 +560,11 @@ impl RcEngine {
                 Vec::new()
             }
             RcInbound::In(m) => match self.host.accept_input(from, &m, now) {
+                // управление выдаётся только с хуками; пропали — ввод не выполняем
+                Verdict::Inject if self.hooks.is_none() => {
+                    log::warn!("управление: ввод от {from} отброшен — хуков нет");
+                    Vec::new()
+                }
                 Verdict::Inject => match self.inject(&m.ev) {
                     Ok(()) => {
                         self.blocked = None;
@@ -1009,17 +1057,27 @@ impl RcEngine {
         self.focus && self.drawing.is_none() && self.controlled().is_some()
     }
 
-    fn sync_hooks(&mut self) {
-        if !self.windows_allowed() {
-            return;
+    /// Хуки стоят (запускает, если ещё нет — и после прошлой неудачи).
+    fn ensure_hooks(&mut self) -> bool {
+        if self.hooks.is_none() {
+            self.hooks = (self.start_hooks)(self.hook_tx.clone());
+            self.hooks_failed = self.hooks.is_none();
         }
+        self.hooks.is_some()
+    }
+
+    fn sync_hooks(&mut self) {
         let host = self.host.is_active();
         let guest = self.guest_capture();
         if !host && !guest {
             self.hooks = None;
+            self.hooks_failed = false;
             return;
         }
-        let h = self.hooks.get_or_insert_with(|| Hooks::start(self.hook_tx.clone()));
+        if self.hooks.is_none() && !self.hooks_failed && !self.ensure_hooks() {
+            self.note("Перехват ввода недоступен");
+        }
+        let Some(h) = &self.hooks else { return };
         h.set_host_watch(host);
         h.set_guest_capture(guest, self.ptt_vk);
     }
@@ -1636,5 +1694,80 @@ mod tests {
         // взяли управление — рисование выключено
         e.take("st2", true);
         assert!(!e.guest_views()["st"].drawing);
+    }
+
+    // ------------------------------------------------------------ хуки не встали
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Стример, у которого хуки встают, только пока `ok` = true.
+    fn host_hooks(ok: Arc<AtomicBool>) -> RcEngine {
+        let mut e = RcEngine::headless(Box::new(inject::DryRun::default()), Box::new(|| None));
+        e.start_hooks = Box::new(move |_| ok.load(Ordering::Relaxed).then(|| Box::new(NoopHooks) as Box<dyn InputHooks>));
+        e.set_target(T, &none());
+        e
+    }
+    fn answer(out: &[Outgoing], to: &str) -> Vec<RcMsg> {
+        out.iter().filter(|o| o.to == vec![to.to_string()]).filter_map(|o| proto::decode_rc(&o.payload)).collect()
+    }
+
+    #[test]
+    fn control_denied_without_hooks() {
+        let ok = Arc::new(AtomicBool::new(false));
+        let mut e = host_hooks(ok.clone());
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Request { level: Level::Control }), &none());
+        let out = e.respond("a", Some(Level::Control), &none());
+        let msgs = answer(&out, "a");
+        assert!(msgs.contains(&RcMsg::Deny), "гость получает отказ: {msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, RcMsg::Grant { .. })));
+        assert!(!e.host.has_grant("a"));
+        assert!(e.host_view().pending.is_empty());
+        assert_eq!(e.notice.as_ref().map(|(t, _)| t.as_str()), Some(NO_HOOKS));
+        // Take без доступа ничего не даёт
+        let s = Session::random();
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Take { session: s, on: true }), &none());
+        assert_eq!(e.host_view().controller, None);
+        // хуки поднялись — следующий запрос выдаётся
+        ok.store(true, Ordering::Relaxed);
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Request { level: Level::Control }), &none());
+        let out = e.respond("a", Some(Level::Control), &none());
+        assert!(answer(&out, "a").iter().any(|m| matches!(m, RcMsg::Grant { level: Level::Control, .. })));
+        assert!(e.hooks.is_some());
+    }
+
+    #[test]
+    fn pointer_works_without_hooks() {
+        let mut e = host_hooks(Arc::new(AtomicBool::new(false)));
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Request { level: Level::Pointer }), &none());
+        let out = e.respond("a", Some(Level::Pointer), &none());
+        let s = answer(&out, "a")
+            .into_iter()
+            .find_map(|m| match m {
+                RcMsg::Grant { level: Level::Pointer, session, .. } => Some(session),
+                _ => None,
+            })
+            .expect("указка выдаётся и без хуков");
+        assert!(e.hooks.is_none());
+        assert!(e.inbound("a", "me", RcInbound::Ptr(PtrMsg { s: s.clone(), x: 0.5, y: 0.5 }), &none()).is_empty());
+        assert_eq!(e.host_view().pointers, vec!["a".to_string()]);
+        // повышение до управления без хуков — отказ, указка остаётся
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Take { session: s.clone(), on: true }), &none());
+        assert_eq!(e.host_view().pending, vec![("a".to_string(), Level::Control)]);
+        let out = e.respond("a", Some(Level::Control), &none());
+        assert!(answer(&out, "a").contains(&RcMsg::Deny));
+        assert_eq!(e.host.state(e.now()).iter().map(|x| (x.who.as_str(), x.level)).collect::<Vec<_>>(), vec![("a", Level::Pointer)]);
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Take { session: s, on: true }), &none());
+        assert_eq!(e.host_view().controller, None);
+    }
+
+    #[test]
+    fn input_dropped_if_hooks_gone() {
+        let (mut e, s, _) = host();
+        e.inbound("a", "me", RcInbound::Rc(RcMsg::Take { session: s.clone(), on: true }), &none());
+        assert_eq!(e.host_view().controller.as_deref(), Some("a"));
+        e.hooks = None;
+        let m = InMsg { s, seq: 1, ev: InputEv::Key { sc: 0x1E, ext: false, down: true } };
+        assert!(e.inbound("a", "me", RcInbound::In(m), &none()).is_empty());
+        assert!(e.host_held.release_all().is_empty(), "ввод не выполнен — ничего не зажато");
     }
 }

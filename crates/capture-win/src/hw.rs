@@ -553,7 +553,7 @@ impl MfEncoder {
 
     /// Новый кадр (NV12-текстура). Если энкодер ждёт вход — сразу отдаём, иначе кадр ждёт (заменяя старый).
     fn push(&self, tex: ID3D11Texture2D, ts_us: i64, sink: &dyn EncodedSink) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.pending = Some((Sx(tex), ts_us));
         self.try_feed(&mut st, sink);
     }
@@ -712,7 +712,7 @@ impl MfEncoder {
             };
             let ty = unsafe { ev.GetType() }.unwrap_or(0) as i32;
             if ty == METransformNeedInput.0 {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.need_input += 1;
                 self.try_feed(&mut st, sink.as_ref());
             } else if ty == METransformHaveOutput.0 {
@@ -914,7 +914,7 @@ impl HwCapture {
         if let Some(l) = &shared.low {
             let (enc, sink) = (l.enc.clone(), l.sink.clone());
             let h = std::thread::Builder::new().name("mft-events-low".into()).spawn(move || enc.run_events(sink)).map_err(e("поток"))?;
-            *l.events.lock().unwrap() = Some(h);
+            *l.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(h);
         }
 
         let d3d = windows_capture::d3d11::create_direct3d_device(&device).map_err(e("IDirect3DDevice"))?;
@@ -956,7 +956,7 @@ impl HwCapture {
                     return Ok(());
                 }
                 {
-                    let mut ls = last_size.lock().unwrap();
+                    let mut ls = last_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if (cs.Width, cs.Height) != *ls {
                         *ls = (cs.Width, cs.Height);
                         drop(frame);
@@ -966,7 +966,7 @@ impl HwCapture {
                     }
                 }
                 {
-                    let last = shared.last.lock().unwrap();
+                    let last = shared.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if last.0.is_some() && last.1.elapsed() < shared.min_interval {
                         return Ok(());
                     }
@@ -986,7 +986,7 @@ impl HwCapture {
                 {
                     // Окно изменило размер: запоминаем, насос сообщит, когда размер устоится (не на каждом шаге перетаскивания).
                     let t = target_size(w, h, &cfg);
-                    let mut want = shared.want_size.lock().unwrap();
+                    let mut want = shared.want_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if t == shared.enc_size {
                         *want = None;
                     } else if want.as_ref().is_none_or(|(s, _, _)| *s != t) {
@@ -994,7 +994,7 @@ impl HwCapture {
                     }
                 }
                 // Контекст устройства один на оба слоя — конвертируем под одним замком.
-                let mut conv = shared.conv.lock().unwrap();
+                let mut conv = shared.conv.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let nv12 = match conv.0.convert(&tex, w, h) {
                     Ok(t) => t,
                     Err(err) => {
@@ -1005,9 +1005,9 @@ impl HwCapture {
                 if let Some(l) = &shared.low
                     && l.n.fetch_add(1, Ordering::Relaxed) % l.every == 0
                 {
-                    match l.conv.lock().unwrap().0.convert(&tex, w, h) {
+                    match l.conv.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.convert(&tex, w, h) {
                         Ok(t) => {
-                            *l.last.lock().unwrap() = Some(Sx(t.clone()));
+                            *l.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Sx(t.clone()));
                             l.enc.push(t, now_us(), l.sink.as_ref());
                         }
                         Err(err) => log::warn!("экономный слой: конвертация кадра: {err}"),
@@ -1015,7 +1015,7 @@ impl HwCapture {
                 }
                 drop(conv);
                 {
-                    let mut last = shared.last.lock().unwrap();
+                    let mut last = shared.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let gap = last.1.elapsed();
                     if crate::diag::on() && last.0.is_some() && gap >= Duration::from_millis(400) {
                         log::info!("ДИАГ захват: живых кадров не было {} мс", gap.as_millis());
@@ -1071,7 +1071,7 @@ impl HwCapture {
         self.shared.enc.shutdown();
         if let Some(l) = &self.shared.low {
             l.enc.shutdown();
-            if let Some(ev) = l.events.lock().unwrap().take() {
+            if let Some(ev) = l.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                 let t = Instant::now();
                 while !ev.is_finished() && t.elapsed() < Duration::from_millis(800) {
                     std::thread::sleep(Duration::from_millis(10));
@@ -1123,7 +1123,7 @@ impl Drop for StartGuard {
         let mut handles: Vec<JoinHandle<()>> = self.events.take().into_iter().collect();
         if let Some(l) = &self.shared.low {
             l.enc.shutdown();
-            handles.extend(l.events.lock().unwrap().take());
+            handles.extend(l.events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
         }
         let t = Instant::now();
         for ev in handles {
@@ -1171,7 +1171,7 @@ fn pump(shared: Arc<Shared>, source: SourceId) {
                 last_repeat = Instant::now() - repeat_every();
             }
         }
-        if let Some((size, since, sent)) = shared.want_size.lock().unwrap().as_mut()
+        if let Some((size, since, sent)) = shared.want_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
             && !*sent
             && since.elapsed() >= RESIZE_SETTLE
         {
@@ -1180,7 +1180,7 @@ fn pump(shared: Arc<Shared>, source: SourceId) {
             shared.sink.event(Event::SizeChanged { width: size.0, height: size.1 });
         }
         let minimized = shared.minimized.load(Ordering::Relaxed);
-        let idle = shared.last.lock().unwrap().1.elapsed();
+        let idle = shared.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.elapsed();
         if source.is_window() && occl_check.elapsed() >= OCCLUSION_CHECK {
             occl_check = Instant::now();
             let h = !minimized && idle >= STALL && source.is_occluded();
@@ -1201,10 +1201,10 @@ fn pump(shared: Arc<Shared>, source: SourceId) {
         if (idle >= repeat_every() || minimized) && (last_repeat.elapsed() >= repeat_every() || key_wanted) {
             last_repeat = Instant::now();
             // Свёрнутое окно: зритель видит последний живой кадр (заглушка — только если кадров ещё не было).
-            let last = shared.last.lock().unwrap().0.as_ref().map(|t| t.0.clone());
+            let last = shared.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.as_ref().map(|t| t.0.clone());
             let tex = match last {
                 Some(t) => Some(t),
-                None if minimized => shared.conv.lock().unwrap().0.placeholder().ok(),
+                None if minimized => shared.conv.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.placeholder().ok(),
                 None => None,
             };
             if let Some(t) = tex {
@@ -1212,13 +1212,13 @@ fn pump(shared: Arc<Shared>, source: SourceId) {
                 shared.repeats.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(l) = &shared.low
-                && let Some(t) = l.last.lock().unwrap().as_ref().map(|t| t.0.clone())
+                && let Some(t) = l.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|t| t.0.clone())
             {
                 l.enc.push(t, now_us(), l.sink.as_ref());
             }
         } else if low_key
             && let Some(l) = &shared.low
-            && let Some(t) = l.last.lock().unwrap().as_ref().map(|t| t.0.clone())
+            && let Some(t) = l.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|t| t.0.clone())
         {
             // зритель экономного слоя попросил ключевой кадр, а картинка стоит — повторить сейчас
             l.enc.push(t, now_us(), l.sink.as_ref());

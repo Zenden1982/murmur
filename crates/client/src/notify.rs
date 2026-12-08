@@ -30,8 +30,13 @@ impl Dnd {
 }
 
 /// Есть ли в сообщении упоминание меня: @логин, @отображаемое имя, @все / @everyone / @here.
+/// `@` внутри кода и блоков кода (`markup::parse`) не считается; спойлер и жирный — считаются (как в Discord).
 pub fn mentions(m: &Message, me: &User) -> bool {
     let text = m.content.to_lowercase();
+    if !text.contains('@') {
+        return false;
+    }
+    let code_runs = crate::markup::parse(&text);
     let mut names = vec![me.name.to_lowercase(), "все".to_string(), "everyone".into(), "here".into()];
     if let Some(d) = me.display_name.as_deref().filter(|d| !d.trim().is_empty()) {
         names.push(d.trim().to_lowercase());
@@ -39,9 +44,11 @@ pub fn mentions(m: &Message, me: &User) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     text.match_indices('@').any(|(i, _)| {
         let rest = &text[i + 1..];
-        // перед «@» не буква (иначе это почта)
+        // перед «@» не буква (иначе это почта), и сам «@» — не внутри кода/блока
         let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_word(c));
+        let in_code = code_runs.iter().any(|r| (r.style.code || r.style.block) && r.src.start <= i && i < r.src.end);
         before_ok
+            && !in_code
             && names.iter().any(|n| {
                 rest.strip_prefix(n.as_str()).is_some_and(|tail| tail.chars().next().is_none_or(|c| !is_word(c)))
             })
@@ -353,6 +360,16 @@ mod tests {
         assert!(!mentions(&msg("neo без собаки"), &me));
         assert!(!mentions(&msg("пиши на a@neo.ru"), &me));
         assert!(!mentions(&msg("@neon"), &me));
+    }
+
+    #[test]
+    fn mention_ignored_inside_code() {
+        let me = user();
+        assert!(!mentions(&msg("`@everyone`"), &me));
+        assert!(!mentions(&msg("```\n@neo\n```"), &me));
+        assert!(!mentions(&msg("команды вида `@все` не будят канал"), &me));
+        assert!(mentions(&msg("||@neo||"), &me));
+        assert!(mentions(&msg("**@neo**"), &me));
     }
 
     #[test]

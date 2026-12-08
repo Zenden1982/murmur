@@ -46,23 +46,23 @@ impl VideoHub {
     }
 
     pub fn frame(&self, identity: &str) -> Option<Frame> {
-        let slots = self.slots.lock().unwrap();
+        let slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = slots.get(identity)?;
         Some(Frame { texture: s.texture.id(), size: s.size, fps: s.fps, stale: s.last.elapsed() > Duration::from_secs(3) })
     }
 
     pub fn remove(&self, identity: &str) {
-        self.slots.lock().unwrap().remove(identity);
+        self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(identity);
     }
 
     pub fn clear(&self) {
-        self.slots.lock().unwrap().clear();
+        self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     /// Кладёт кадр: тот же размер — обновление существующей текстуры, иначе — новая.
     fn put(&self, identity: &str, image: ColorImage, fps: f32) {
         let size = image.size;
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match slots.get_mut(identity) {
             Some(s) if s.size == size => {
                 s.texture.set_partial([0, 0], image, TextureOptions::LINEAR);
@@ -220,6 +220,21 @@ mod tests {
         }
         let p = to_image(&buf).unwrap().pixels[0];
         assert!(p.r() > 200 && p.b() < 60, "{p:?}");
+    }
+
+    #[test]
+    fn poisoned_slots_do_not_panic() {
+        // Паника в другом потоке отравляет мьютекс — чтение кадра не должно паниковать.
+        let hub = VideoHub::new(&egui::Context::default());
+        let slots = hub.slots.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = slots.lock().unwrap();
+            panic!("poison slots");
+        })
+        .join();
+        assert!(hub.frame("neo").is_none());
+        hub.remove("neo");
+        hub.clear();
     }
 
     #[test]

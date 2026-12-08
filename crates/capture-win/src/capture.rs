@@ -270,7 +270,7 @@ impl GraphicsCaptureApiHandler for Handler {
             self.stat_at = Instant::now();
         }
         {
-            let mut slot = self.shared.slot.lock().unwrap();
+            let mut slot = self.shared.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.latest = Some(buf); // старый неотправленный кадр выбрасывается
             slot.seq += 1;
         }
@@ -341,7 +341,7 @@ fn pump(shared: Arc<Shared>, source: SourceId) {
     let mut screen = crate::diag::ScreenWatch::default();
     loop {
         let fresh = {
-            let mut slot = shared.slot.lock().unwrap();
+            let mut slot = shared.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if slot.seq == last_seq && !shared.stop.load(Ordering::Relaxed) && !shared.closed.load(Ordering::Relaxed) {
                 slot = shared.cv.wait_timeout(slot, POLL).unwrap().0;
             }

@@ -3,7 +3,7 @@
 //! Управляющий: пока он управляет и окно Murmur в фокусе — клавиши уходят другу и не достаются своей системе.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -229,33 +229,49 @@ pub struct Hooks {
 }
 
 impl Hooks {
-    pub fn start(tx: UnboundedSender<HookEvent>) -> Hooks {
-        *TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx);
+    /// `None` — хуки не встали (оба или один): управлять без них нельзя — не будет паузы «друг главнее» и Ctrl+Alt+Пробел.
+    pub fn start(tx: UnboundedSender<HookEvent>) -> Option<Hooks> {
+        let slot = TX.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
         let (id_tx, id_rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("rc-hooks".into())
-            .spawn(move || unsafe {
-                let module = GetModuleHandleW(std::ptr::null());
-                let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), module, 0);
-                let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
-                if kb.is_null() || ms.is_null() {
-                    log::warn!("управление: хуки ввода не установлены");
-                }
-                let _ = id_tx.send(GetCurrentThreadId());
-                let mut msg: MSG = std::mem::zeroed();
-                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+        let spawned = std::thread::Builder::new().name("rc-hooks".into()).spawn(move || unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), module, 0);
+            let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+            if kb.is_null() || ms.is_null() {
+                log::warn!("управление: хуки ввода не установлены (клавиатура: {}, мышь: {})", !kb.is_null(), !ms.is_null());
                 if !kb.is_null() {
                     UnhookWindowsHookEx(kb);
                 }
                 if !ms.is_null() {
                     UnhookWindowsHookEx(ms);
                 }
-            })
-            .expect("rc-hooks thread");
-        Hooks { thread_id: id_rx.recv().unwrap_or(0) }
+                let _ = id_tx.send(None);
+                return;
+            }
+            let _ = id_tx.send(Some(GetCurrentThreadId()));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            UnhookWindowsHookEx(kb);
+            UnhookWindowsHookEx(ms);
+        });
+        let thread_id = match spawned {
+            Ok(_) => id_rx.recv().ok().flatten(),
+            Err(e) => {
+                log::warn!("управление: поток хуков не запущен: {e}");
+                None
+            }
+        };
+        match thread_id {
+            Some(thread_id) => Some(Hooks { thread_id }),
+            None => {
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                None
+            }
+        }
     }
 
     pub fn set_host_watch(&self, on: bool) {
@@ -281,7 +297,7 @@ impl Drop for Hooks {
             unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
         }
         if let Some(m) = TX.get() {
-            *m.lock().unwrap() = None;
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
 }
