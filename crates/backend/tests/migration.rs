@@ -30,8 +30,9 @@ async fn migration_moves_existing_data() {
             .fetch_all(&pool).await.unwrap();
     assert_eq!(roles.iter().map(|r| r.1).collect::<Vec<_>>(), vec![2, 1, 0]);
     // 0010: модератору (и выше) — MANAGE_MESSAGES (128); 0011: @everyone получает 65024, «Владельца» больше нет;
-    // 0012: @everyone получает ещё VIEW_CHANNEL | READ_HISTORY (196608)
-    assert_eq!((roles[1].2, roles[2].2), (15 | 128, 1 | 65024 | 196608));
+    // 0012: @everyone получает ещё VIEW_CHANNEL | READ_HISTORY (196608);
+    // 0014: админ-подобным (тут «Модератор» с битом 128) — MENTION_EVERYONE (262144), @everyone — без
+    assert_eq!((roles[1].2, roles[2].2), (15 | 128 | 262144, 1 | 65024 | 196608));
     assert_eq!(roles[0].2 & 128, 128);
     let members: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT m.user_id, r.position FROM server_members m JOIN server_roles r ON r.id = m.role_id WHERE m.server_id = 1 ORDER BY m.user_id",
@@ -114,7 +115,14 @@ async fn migration_0011_keeps_effective_perms() {
     for ((uid, o), (uid2, n)) in old.iter().zip(&new) {
         assert_eq!(uid, uid2);
         assert_eq!(n & 255, o & 255, "управленческие права u{uid} не изменились");
-        if *uid == 1 { assert_eq!(*n, 65535); } else { assert_eq!(n & !255, 65024 | 196608, "u{uid}: базовые права"); }
+        if *uid == 1 {
+            assert_eq!(*n, 65535);
+        } else {
+            // 0014 добавила MENTION_EVERYONE (262144) ролям с ADMINISTRATOR/MANAGE_SERVER/MANAGE_MESSAGES
+            let mention = i64::from(o & (256 | 64 | 128) != 0) * 262144;
+            let want = 65024 | 196608 | mention;
+            assert_eq!(n & !255, want, "u{uid}: базовые права");
+        }
     }
 }
 
@@ -172,7 +180,10 @@ async fn migration_0012_keeps_everyone_access() {
     assert_eq!(before.len(), after.len());
     for ((id, old), (id2, new, def)) in before.iter().zip(&after) {
         assert_eq!(id, id2);
-        let want = if *def == 1 { old | 196608 } else { *old };
+        let mut want = if *def == 1 { old | 196608 } else { *old };
+        if *def == 0 && old & (256 | 64 | 128) != 0 {
+            want |= 262144; // 0014: бит «Упоминать @все» — админ-подобным ролям
+        }
         assert_eq!(*new, want, "роль {id}");
     }
     assert!(after.iter().any(|r| r.1 == 4099), "своя роль не изменилась");
@@ -226,6 +237,37 @@ async fn migration_0012_constraints() {
     sqlx::query("DELETE FROM channels WHERE id = 22").execute(&pool).await.unwrap();
     sqlx::query("DELETE FROM channel_categories WHERE id = 7").execute(&pool).await.unwrap();
     assert_eq!((count("channel_overwrites").await, count("category_overwrites").await), (0, 0));
+}
+
+/// Миграция 0014: бит «Упоминать @все» (262144) — ролям с ADMINISTRATOR (256), MANAGE_SERVER (64) или
+/// MANAGE_MESSAGES (128); @everyone и роли без этих прав — без бита.
+#[tokio::test]
+async fn migration_0014_mention_everyone() {
+    let pool = pool().await;
+    let m = server_0011(&pool).await;
+    m.run_to(13, &pool).await.unwrap();
+    for (name, perms) in [("Цензор", 128), ("Строитель", 64), ("Босс", 256), ("Завхоз", 513)] {
+        sqlx::query("INSERT INTO server_roles (server_id, name, position, permissions, is_default) VALUES (1, ?, 5, ?, 0)")
+            .bind(name)
+            .bind(perms)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let before: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT name, permissions, is_default FROM server_roles ORDER BY id").fetch_all(&pool).await.unwrap();
+    m.run(&pool).await.unwrap();
+    let after: Vec<(String, i64, i64)> =
+        sqlx::query_as("SELECT name, permissions, is_default FROM server_roles ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(before.len(), after.len());
+    for ((name, old, def), (name2, new, def2)) in before.iter().zip(&after) {
+        assert_eq!((name.as_str(), *def), (name2.as_str(), *def2));
+        let want = if *def == 0 && old & (256 | 64 | 128) != 0 { old | 262144 } else { *old };
+        assert_eq!(*new, want, "роль {name}");
+    }
+    let perms = |name: &str| after.iter().find(|r| r.0 == name).unwrap().1;
+    assert!(perms("Админ") & 262144 != 0 && perms("Модератор") & 262144 != 0, "админ-подобные — с битом");
+    assert!(perms("@everyone") & 262144 == 0 && perms("Завхоз") & 262144 == 0, "@everyone и роль без прав — без бита");
 }
 
 #[tokio::test]

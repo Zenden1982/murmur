@@ -827,7 +827,10 @@ async fn events_stream() {
     assert_eq!(s, StatusCode::CREATED);
     let sent: Message = serde_json::from_value(v).unwrap();
     match next_event(&mut body, &mut buf).await {
-        ServerEvent::MessageCreated { message } => assert_eq!(message, sent),
+        ServerEvent::MessageCreated { message } => {
+            assert_eq!(message.mention_everyone, Some(false), "флаг «упоминание всех» — только в событии");
+            assert_eq!(Message { mention_everyone: None, ..message }, sent, "ответ POST — без флага");
+        }
         e => panic!("ожидали message_created, пришло {e:?}"),
     }
 

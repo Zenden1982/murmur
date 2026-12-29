@@ -15,6 +15,15 @@ pub const ARG_AFTER_UPDATE: &str = "--after-update";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Window(pub isize);
 
+/// Рабочая область без панели задач в физических пикселях виртуального рабочего стола.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkArea {
+    pub min: [i32; 2],
+    pub max: [i32; 2],
+    /// Масштаб Windows (DPI / 96), без масштабирования egui.
+    pub scale: f32,
+}
+
 impl Window {
     pub fn from_cc(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(windows)]
@@ -125,6 +134,31 @@ mod win {
 
     pub fn is_visible(w: Window) -> bool {
         w.0 != 0 && unsafe { IsWindowVisible(w.0 as HWND) } != 0
+    }
+
+    pub fn work_area(window: Window, point: Option<[i32; 2]>) -> Option<WorkArea> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+        let monitor = match point {
+            Some([x, y]) => unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) },
+            None if window.0 != 0 => unsafe { MonitorFromWindow(window.0 as HWND, MONITOR_DEFAULTTONEAREST) },
+            None => return None,
+        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        let r = info.rcWork;
+        if r.right <= r.left || r.bottom <= r.top {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (0, 0);
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } < 0 || dpi_x == 0 {
+            return None;
+        }
+        Some(WorkArea { min: [r.left, r.top], max: [r.right, r.bottom], scale: dpi_x as f32 / 96.0 })
     }
 
     pub fn minimize_inactive(w: Window) {
@@ -262,6 +296,17 @@ pub fn is_visible(w: Window) -> bool {
     {
         let _ = w;
         true
+    }
+}
+
+/// Монитор, ближайший к точке в физических пикселях, а без точки — к главному окну.
+pub fn work_area(window: Window, point: Option<[i32; 2]>) -> Option<WorkArea> {
+    #[cfg(windows)]
+    return win::work_area(window, point);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, point);
+        None
     }
 }
 

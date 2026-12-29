@@ -369,7 +369,9 @@ impl Model {
             | ServerEvent::Summon { .. }
             | ServerEvent::ReadState { .. }
             | ServerEvent::Call { .. }
-            | ServerEvent::GroupCall { .. } => {}
+            | ServerEvent::GroupCall { .. }
+            // применяет app.rs (шаг C1c — пока пропускаем)
+            | ServerEvent::NotifySettings { .. } => {}
         }
     }
 

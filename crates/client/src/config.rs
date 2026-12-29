@@ -160,6 +160,8 @@ pub struct Settings {
     pub pip_panel: Option<(f32, f32, f32)>,
     /// Положение (x, y) на экране и ширина окна ОС с плеером.
     pub pip_window: Option<(f32, f32, f32)>,
+    /// Физических пикселей на пункт при сохранении координат PiP.
+    pub pip_window_ppp: Option<f32>,
     /// Громкость звука трансляций участников по identity (отдельно от голоса).
     pub stream_volume: HashMap<String, f32>,
     /// «Закрыть» прячет окно в трей (выход — меню значка в трее).
@@ -239,6 +241,7 @@ impl Default for Settings {
             pip_topmost: true,
             pip_panel: None,
             pip_window: None,
+            pip_window_ppp: None,
             stream_volume: HashMap::new(),
             close_to_tray: true,
             autostart: true,
@@ -409,6 +412,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"sounds":true}"#).unwrap();
         assert!(s.pip_auto && s.pip_topmost);
         assert_eq!((s.pip_panel, s.pip_window), (None, None));
+        assert_eq!(s.pip_window_ppp, None);
         assert_eq!((s.stream_encoder, s.stream_bitrate_mbps), (crate::stream::EncoderPref::Auto, None));
     }
 }

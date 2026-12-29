@@ -743,7 +743,7 @@ impl ChannelSettings {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, model: &Model, people: &People) {
+    pub fn ui(&mut self, ctx: &egui::Context, model: &Model, people: &People, supports_mentions: bool) {
         self.refresh(model);
         let Some(mut w) = self.window.take() else { return };
         let (Some(s), tabs) = (subject(model, w.server, w.obj), tabs(model, w.server, w.obj)) else { return };
@@ -792,7 +792,7 @@ impl ChannelSettings {
                         ui.set_max_width(wide);
                         action = match w.tab {
                             Tab::Main => w.ui_main(ui, &s),
-                            Tab::Access => w.ui_access(ui, model, people, &s),
+                            Tab::Access => w.ui_access(ui, model, people, &s, supports_mentions),
                         };
                     });
                     for e in &errors {
@@ -847,7 +847,7 @@ impl Window {
         req.filter(|_| clicked || enter).map(Action::Save)
     }
 
-    fn ui_access(&mut self, ui: &mut Ui, model: &Model, people: &People, s: &Subject) -> Option<Action> {
+    fn ui_access(&mut self, ui: &mut Ui, model: &Model, people: &People, s: &Subject, supports_mentions: bool) -> Option<Action> {
         let Some(info) = self.access.info.clone() else {
             let Some(e) = &self.access.load_error else {
                 kit::spinner(ui, 18.0);
@@ -875,7 +875,7 @@ impl Window {
             self.access.advanced = !self.access.advanced;
         }
         if self.access.advanced {
-            action = self.advanced(ui, model, people, s, &info).or(action);
+            action = self.advanced(ui, model, people, s, &info, supports_mentions).or(action);
         }
         action.map(Action::Edit)
     }
@@ -996,7 +996,7 @@ impl Window {
     }
 
     /// «Точные настройки»: слева роли и люди, справа права выбранного.
-    fn advanced(&mut self, ui: &mut Ui, model: &Model, people: &People, s: &Subject, info: &AccessInfo) -> Option<Edit> {
+    fn advanced(&mut self, ui: &mut Ui, model: &Model, people: &People, s: &Subject, info: &AccessInfo, supports_mentions: bool) -> Option<Edit> {
         let p = t::p();
         let server = self.server;
         let mut rows = sorted_rows(model, server, &info.overwrites, self.access.selected);
@@ -1033,7 +1033,7 @@ impl Window {
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 if let Some(r) = rows.iter().find(|r| Some(r.target) == self.access.selected) {
-                    action = self.editor(ui, model, s, info, r);
+                    action = self.editor(ui, model, s, info, r, supports_mentions);
                 }
             });
         });
@@ -1042,7 +1042,7 @@ impl Window {
     }
 
     /// Права выбранной роли или человека.
-    fn editor(&mut self, ui: &mut Ui, model: &Model, s: &Subject, info: &AccessInfo, r: &AccessOverwrite) -> Option<Edit> {
+    fn editor(&mut self, ui: &mut Ui, model: &Model, s: &Subject, info: &AccessInfo, r: &AccessOverwrite, supports_mentions: bool) -> Option<Edit> {
         let server = self.server;
         let busy = self.access.edit.is_some();
         let old = Overwrite { allow: r.allow, deny: r.deny };
@@ -1057,7 +1057,7 @@ impl Window {
         for (name, list) in groups(s.kind) {
             ui.add_space(8.0);
             caption(ui, name);
-            for perm in list {
+            for perm in roles_ui::visible_perms(list, supports_mentions) {
                 let now = tri_of(old, perm.bit);
                 let blocks = Tri::ALL.map(|to| bit_block(model, server, s.perms, r.target, perm.bit, now, to).filter(|_| to != now));
                 if let Some(to) = perm_row(ui, perm, now, !busy, blocks, common) {
@@ -1471,6 +1471,8 @@ mod tests {
             let list: Vec<u32> = groups(kind).iter().flat_map(|(_, g)| g.iter().map(|p| p.bit)).collect();
             assert_eq!(list.iter().fold(0, |a, b| a | b), bits, "{kind:?}");
             assert_eq!(list.len() as u32, bits.count_ones(), "каждое право — один раз");
+            let old = groups(kind).into_iter().flat_map(|(_, g)| roles_ui::visible_perms(g, false)).fold(0, |a, p| a | p.bit);
+            assert_eq!(old, bits & !perm::MENTION_EVERYONE, "{kind:?}");
         }
     }
 
@@ -1912,7 +1914,7 @@ mod tests {
                 for _ in 0..4 {
                     let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), MIN)), events: events.take().unwrap_or_default(), ..Default::default() };
                     let (settings, model, people) = (&mut self.settings, &self.model, &self.people);
-                    self.out = self.ctx.run_ui(input, |ui| settings.ui(ui.ctx(), model, people));
+                    self.out = self.ctx.run_ui(input, |ui| settings.ui(ui.ctx(), model, people, true));
                     self.out.textures_delta.clear(); // рисовать нечем
                 }
             }

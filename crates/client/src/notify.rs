@@ -29,29 +29,51 @@ impl Dnd {
 
 }
 
-/// Есть ли в сообщении упоминание меня: @логин, @отображаемое имя, @все / @everyone / @here.
-/// `@` внутри кода и блоков кода (`markup::parse`) не считается; спойлер и жирный — считаются (как в Discord).
-pub fn mentions(m: &Message, me: &User) -> bool {
-    let text = m.content.to_lowercase();
-    if !text.contains('@') {
+const ALL: [&str; 3] = ["все", "everyone", "here"];
+
+pub fn hit(m: &Message, me: Option<&User>, reply: bool) -> crate::notify_prefs::Hit {
+    crate::notify_prefs::Hit {
+        me: me.is_some_and(|user| mentions_me(m, user)),
+        all: m.mention_everyone != Some(false) && mentions_all(m),
+        reply,
+    }
+}
+
+fn mentions_me(m: &Message, me: &User) -> bool {
+    if !m.content.contains('@') {
         return false;
     }
+    let login = me.name.to_lowercase();
+    let display = me.display_name.as_deref().unwrap_or_default().trim().to_lowercase();
+    // Совпадение имени с массовым упоминанием не обходит запрет сервера.
+    let personal = |name: &str| !name.is_empty() && !ALL.contains(&name);
+    mentions(&m.content, |rest| {
+        (personal(&login) && matches_name(rest, &login)) || (personal(&display) && matches_name(rest, &display))
+    })
+}
+
+fn mentions_all(m: &Message) -> bool {
+    m.content.contains('@') && mentions(&m.content, |rest| ALL.iter().any(|name| matches_name(rest, name)))
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn matches_name(rest: &str, name: &str) -> bool {
+    rest.strip_prefix(name).is_some_and(|tail| tail.chars().next().is_none_or(|c| !is_word(c)))
+}
+
+/// Код и блоки кода не считаются, спойлер и жирный — считаются.
+fn mentions(content: &str, matches: impl Fn(&str) -> bool) -> bool {
+    let text = content.to_lowercase();
     let code_runs = crate::markup::parse(&text);
-    let mut names = vec![me.name.to_lowercase(), "все".to_string(), "everyone".into(), "here".into()];
-    if let Some(d) = me.display_name.as_deref().filter(|d| !d.trim().is_empty()) {
-        names.push(d.trim().to_lowercase());
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     text.match_indices('@').any(|(i, _)| {
         let rest = &text[i + 1..];
         // перед «@» не буква (иначе это почта), и сам «@» — не внутри кода/блока
         let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_word(c));
         let in_code = code_runs.iter().any(|r| (r.style.code || r.style.block) && r.src.start <= i && i < r.src.end);
-        before_ok
-            && !in_code
-            && names.iter().any(|n| {
-                rest.strip_prefix(n.as_str()).is_some_and(|tail| tail.chars().next().is_none_or(|c| !is_word(c)))
-            })
+        before_ok && !in_code && matches(rest)
     })
 }
 
@@ -59,11 +81,6 @@ pub fn mentions(m: &Message, me: &User) -> bool {
 /// Тогда уведомлять не о чем, а канал прочитан.
 pub fn watching(open: bool, focused: bool, away: bool) -> bool {
     open && focused && !away
-}
-
-/// Уведомлять ли о сообщении: в ЛС — обо всех, в канале — об упоминании и об ответе мне.
-pub fn wants(dm: bool, mention: bool, reply: bool, notify_dm: bool, notify_mention: bool) -> bool {
-    if dm { notify_dm } else { (mention || reply) && notify_mention }
 }
 
 /// Заголовок toast: `channel` — имя канала сервера (None — ЛС), `reply` — это ответ мне.
@@ -353,23 +370,42 @@ mod tests {
     #[test]
     fn mention_detection() {
         let me = user();
-        assert!(mentions(&msg("привет @neo!"), &me));
-        assert!(mentions(&msg("@Нео, ты тут?"), &me));
-        assert!(mentions(&msg("всем @все"), &me));
-        assert!(mentions(&msg("@everyone"), &me));
-        assert!(!mentions(&msg("neo без собаки"), &me));
-        assert!(!mentions(&msg("пиши на a@neo.ru"), &me));
-        assert!(!mentions(&msg("@neon"), &me));
+        assert!(mentions_me(&msg("привет @neo!"), &me));
+        assert!(mentions_me(&msg("@Нео, ты тут?"), &me));
+        assert!(!mentions_me(&msg("neo без собаки"), &me));
+        assert!(!mentions_me(&msg("пиши на a@neo.ru"), &me));
+        assert!(!mentions_me(&msg("@neon"), &me));
+        for text in ["всем @все", "@Everyone", "**@here**"] {
+            assert!(mentions_all(&msg(text)));
+            assert!(!mentions_me(&msg(text), &me));
+        }
     }
 
     #[test]
     fn mention_ignored_inside_code() {
         let me = user();
-        assert!(!mentions(&msg("`@everyone`"), &me));
-        assert!(!mentions(&msg("```\n@neo\n```"), &me));
-        assert!(!mentions(&msg("команды вида `@все` не будят канал"), &me));
-        assert!(mentions(&msg("||@neo||"), &me));
-        assert!(mentions(&msg("**@neo**"), &me));
+        assert!(!mentions_all(&msg("`@everyone`")));
+        assert!(!mentions_me(&msg("```\n@neo\n```"), &me));
+        assert!(!mentions_all(&msg("команды вида `@все` не будят канал")));
+        assert!(mentions_me(&msg("||@neo||"), &me));
+        assert!(mentions_me(&msg("**@neo**"), &me));
+    }
+
+    #[test]
+    fn everyone_respects_server_flag_and_legacy_messages() {
+        let mut me = user();
+        let mut m = msg("@everyone и @neo");
+        assert!(hit(&m, Some(&me), false).all);
+        m.mention_everyone = Some(false);
+        let h = hit(&m, Some(&me), true);
+        assert!(h.me && h.reply && !h.all);
+        me.display_name = Some("Everyone".into());
+        m.content = "@everyone".into();
+        assert!(!hit(&m, Some(&me), false).me);
+        m.mention_everyone = Some(true);
+        assert!(hit(&m, Some(&me), false).all);
+        m.content = "`@everyone`".into();
+        assert!(!hit(&m, Some(&me), false).all);
     }
 
     #[test]
@@ -386,17 +422,6 @@ mod tests {
         for (open, focused, away) in [(false, true, false), (true, false, false), (true, true, true), (false, false, true)] {
             assert!(!watching(open, focused, away), "{open} {focused} {away}");
         }
-    }
-
-    #[test]
-    fn reply_notifies_like_mention() {
-        for (mention, reply) in [(true, false), (false, true), (true, true)] {
-            assert!(wants(false, mention, reply, false, true), "{mention} {reply}");
-            assert!(!wants(false, mention, reply, true, false), "выключено: {mention} {reply}");
-        }
-        assert!(!wants(false, false, false, true, true), "обычное сообщение канала");
-        assert!(wants(true, false, false, true, false));
-        assert!(!wants(true, true, true, false, true), "ЛС — только своя настройка");
     }
 
     #[test]

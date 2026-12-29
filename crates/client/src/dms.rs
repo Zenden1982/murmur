@@ -231,8 +231,10 @@ impl Dms {
 
     /// Значки диалогов под кнопкой «Друзья»: сначала с непрочитанными, звонком и открытый, затем недавние.
     /// Возвращает id нажатого.
-    pub fn rail(&self, ui: &mut Ui, people: &People, unread: &Unread, open: Option<i64>) -> Option<i64> {
-        let important = |d: &DmChannel| unread.count(d.id) > 0 || d.call.is_some() || open == Some(d.id);
+    pub fn rail(&self, ui: &mut Ui, people: &People, unread: &Unread, open: Option<i64>, menus: &mut crate::notify_menu::Menus<'_>) -> Option<i64> {
+        let (prefs, now) = (menus.prefs, menus.now);
+        let count = |id| if prefs.muted(proto::NotifyKind::Channel, id, now) { 0 } else { unread.count(id) };
+        let important = |d: &DmChannel| count(d.id) > 0 || d.call.is_some() || open == Some(d.id);
         let mut shown: Vec<&DmChannel> = self.list.iter().filter(|d| important(d)).collect();
         for d in &self.list {
             if shown.len() >= RAIL_MAX {
@@ -253,13 +255,9 @@ impl Dms {
             let k = ui.ctx().animate_bool_with_time(resp.id, active || resp.hovered(), kit::HOVER_S * 1.5);
             people.paint(ui.painter(), rect.center(), 22.0 - 1.0 * (1.0 - k), &d.user, 0.0, false);
             if d.call.is_some() {
-                ui.painter().circle_stroke(rect.center(), 23.5, Stroke::new(2.5, p.status_online));
-                let c = pos2(rect.right() - 5.0, rect.top() + 5.0);
-                ui.painter().circle_filled(c, 9.0, p.rail);
-                ui.painter().circle_filled(c, 7.5, p.status_online);
-                ui.painter().text(c, Align2::CENTER_CENTER, phf::PHONE, t::icon_fill(10.0), p.on_accent);
+                paint_rail_call(ui, rect);
             }
-            let n = unread.count(d.id);
+            let n = count(d.id);
             if n > 0 && !active {
                 kit::count_badge(ui.painter(), pos2(rect.right() - 4.0, rect.bottom() - 4.0), &badge_text(n), p.rail);
             }
@@ -268,13 +266,46 @@ impl Dms {
                 let r = Rect::from_center_size(pos2(left + 2.0, rect.center().y), vec2(4.0, h));
                 ui.painter().rect_filled(r, CornerRadius::same(2), if active { p.accent } else { p.text_muted });
             }
-            let resp = resp.on_hover_text(d.user.shown_name()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            menus.rail(ui, &resp, proto::NotifyKind::Channel, d.id);
+            let tip = menus.rail_tip(proto::NotifyKind::Channel, d.id, d.user.shown_name());
+            let resp = resp.on_hover_text(tip.as_ref()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if resp.clicked() {
                 pick = Some(d.id);
             }
         }
         pick
     }
+}
+
+/// Значок текущего группового звонка под кнопкой «Друзья».
+pub fn group_rail_button(ui: &mut Ui, participants: usize, active: bool) -> bool {
+    let p = t::p();
+    let left = ui.max_rect().left();
+    ui.add_space(8.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), 22.0, p.accent);
+    painter.text(rect.center(), Align2::CENTER_CENTER, phf::USERS_THREE, t::icon_fill(24.0), p.on_accent);
+    paint_rail_call(ui, rect);
+    if active || resp.hovered() {
+        let h = if active { 36.0 } else { 18.0 };
+        let r = Rect::from_center_size(pos2(left + 2.0, rect.center().y), vec2(4.0, h));
+        painter.rect_filled(r, CornerRadius::same(2), if active { p.accent } else { p.text_muted });
+    }
+    let count = t::plural(participants, "участник", "участника", "участников");
+    resp.on_hover_text(format!("{GROUP_NAME} · {count}"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn paint_rail_call(ui: &Ui, rect: Rect) {
+    let p = t::p();
+    let painter = ui.painter();
+    painter.circle_stroke(rect.center(), 23.5, Stroke::new(2.5, p.status_online));
+    let c = pos2(rect.right() - 5.0, rect.top() + 5.0);
+    painter.circle_filled(c, 9.0, p.rail);
+    painter.circle_filled(c, 7.5, p.status_online);
+    painter.text(c, Align2::CENTER_CENTER, phf::PHONE, t::icon_fill(10.0), p.on_accent);
 }
 
 /// Что нажали в шапке диалога.

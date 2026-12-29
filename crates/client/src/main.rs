@@ -22,6 +22,8 @@ mod config;
 mod crash;
 mod crop;
 mod denoise;
+#[cfg(feature = "diag")]
+mod diag_mem;
 mod dms;
 mod emoji;
 mod desktop;
@@ -60,6 +62,9 @@ mod tray;
 mod gif_picker;
 mod groupcalls;
 mod notify;
+mod notify_prefs;
+mod notify_sync;
+mod notify_menu;
 mod unread;
 mod update;
 mod video;

@@ -116,7 +116,9 @@ pub mod perm {
     pub const VIEW_CHANNEL: u32 = 65536;
     /// Читать историю сообщений канала.
     pub const READ_HISTORY: u32 = 131072;
-    pub const ALL: u32 = 0x3FFFF;
+    /// Упоминать @все/@everyone/@here — будить весь канал.
+    pub const MENTION_EVERYONE: u32 = 1 << 18;
+    pub const ALL: u32 = 0x7FFFF;
     /// Права @everyone по умолчанию.
     pub const EVERYONE_DEFAULT: u32 =
         INVITE | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | CONNECT | SPEAK | CAMERA | STREAM | VIEW_CHANNEL | READ_HISTORY;
@@ -124,7 +126,7 @@ pub mod perm {
     /// Биты, настраиваемые в любом канале и категории.
     pub const CHANNEL_COMMON: u32 = VIEW_CHANNEL | MANAGE_CHANNELS | MANAGE_ROLES;
     /// Только в текстовом канале (без общих).
-    pub const CHANNEL_TEXT: u32 = READ_HISTORY | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | MANAGE_MESSAGES;
+    pub const CHANNEL_TEXT: u32 = READ_HISTORY | SEND_MESSAGES | ATTACH_FILES | ADD_REACTIONS | MANAGE_MESSAGES | MENTION_EVERYONE;
     /// Только в голосовом канале (без общих).
     pub const CHANNEL_VOICE: u32 = CONNECT | SPEAK | CAMERA | STREAM;
     /// Всё, что настраивается в категории.
@@ -932,6 +934,11 @@ pub struct Message {
     /// Личный признак события `message_created`: это ответ мне, уведомить. В истории и ответах на запросы — false.
     #[serde(default)]
     pub reply_ping: bool,
+    /// Личный признак события `message_created`: у автора есть право «Упоминать @все» и в тексте есть упоминание
+    /// всех — будить канал. `Some(false)` — права не было (в ЛС его не бывает), `None` — старый сервер.
+    /// В истории и ответах на запросы — `None`, как у `reply_ping`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_everyone: Option<bool>,
 }
 
 /// `GET /servers/{id}/search` и `GET /dms/{channel_id}/search`: страница результатов (`limits::SEARCH_PAGE`).
@@ -981,6 +988,24 @@ pub fn quote_text(content: &str) -> (QuoteKind, String) {
         None => line,
     };
     (if text.is_empty() { QuoteKind::Attachment } else { QuoteKind::Text }, text)
+}
+
+/// Упоминание всех в тексте: `@все`, `@everyone` или `@here` (без учёта регистра). Перед `@` и после имени —
+/// не буква, цифра и не `_` (иначе это часть другого слова, например `@everyones` или `@всем`). Разметку не
+/// разбирает: упоминание в коде отсекает клиент (`notify::mentions`).
+pub fn mentions_everyone(text: &str) -> bool {
+    const NAMES: [&str; 3] = ["все", "everyone", "here"];
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.char_indices().any(|(i, c)| {
+        if c != '@' || i > 0 && text[..i].chars().next_back().is_some_and(word) {
+            return false;
+        }
+        NAMES.iter().any(|name| {
+            let mut rest = text[i + 1..].chars();
+            let hit = name.chars().all(|n| rest.next().is_some_and(|c| c.to_lowercase().eq(n.to_lowercase())));
+            hit && !rest.next().is_some_and(word)
+        })
+    })
 }
 
 /// Реакция на сообщение: имя (из `REACTIONS` или сам Unicode-эмодзи, см. `reaction_valid`) и кто поставил.
@@ -1073,6 +1098,46 @@ pub struct EditMessageRequest {
     pub content: String,
 }
 
+/// Цель настройки уведомлений: сервер целиком или отдельный канал.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyKind {
+    Server,
+    /// Канал сервера или диалог ЛС.
+    Channel,
+}
+
+/// Уровень уведомлений сервера/канала: что в нём будит. Строки нет — уровень по умолчанию
+/// (у сервера — «упоминания», канал без строки — как его сервер).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyLevel {
+    /// Каждое сообщение.
+    All,
+    /// Упоминания, ответы мне и @все.
+    Mentions,
+    /// Ничего, даже упоминания.
+    None,
+}
+
+/// Одна настройка уведомлений (строка на человека): `GET /notify-settings` — все мои, `PUT /notify-settings` —
+/// записать или удалить одну. Пустая (уровня нет, не заглушено, @все не подавлено) — настройки нет: `PUT` её
+/// удаляет. В ЛС имеют смысл только `kind: channel` и `muted_until`: уровень и `suppress_everyone` сервер не
+/// сохраняет.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifySetting {
+    pub kind: NotifyKind,
+    pub target_id: i64,
+    #[serde(default)]
+    pub level: Option<NotifyLevel>,
+    /// Заглушено до (unix-секунды): `Some(0)` — навсегда, `None` — не заглушено.
+    #[serde(default)]
+    pub muted_until: Option<i64>,
+    /// Сервер: `@все` меня не будит.
+    #[serde(default)]
+    pub suppress_everyone: bool,
+}
+
 /// Событие потока `GET /events` (SSE, поле `data` — этот JSON). Незнакомые `type` клиент пропускает.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1114,6 +1179,9 @@ pub enum ServerEvent {
     Activity { user_id: i64, activity: Option<Activity> },
     /// Меня зовут в голосовой канал.
     Summon { from: PublicUser, server_id: i64, channel_id: i64 },
+    /// Изменилась моя настройка уведомлений (этим клиентом или другим моим) — применить `setting`;
+    /// пустая — убрать у себя. Другим людям не приходит.
+    NotifySettings { setting: NotifySetting },
 }
 
 /// Личный диалог (ЛС): канал на двоих. Сообщения — как у текстового канала: `/channels/{id}/messages`.
@@ -1465,10 +1533,21 @@ mod tests {
 
     #[test]
     fn stage2_bits() {
-        assert_eq!(perm::ALL, 0x3FFFF);
+        assert_eq!(perm::ALL, 0x7FFFF);
         assert_eq!(perm::EVERYONE_DEFAULT, 65025 | 196608);
         assert_eq!(perm::VIEW_CHANNEL, 65536);
         assert_eq!(perm::READ_HISTORY, 131072);
+    }
+
+    /// Бит «Упоминать @все» (0014): в ALL и текстовых каналах, но не в правах @everyone по умолчанию.
+    #[test]
+    fn mention_everyone_bit() {
+        assert_eq!(perm::MENTION_EVERYONE, 1 << 18);
+        assert!(perm::has(perm::ALL, perm::MENTION_EVERYONE));
+        assert!(perm::has(perm::CHANNEL_TEXT, perm::MENTION_EVERYONE), "только в текстовых каналах");
+        assert!(!perm::has(perm::CHANNEL_COMMON | perm::CHANNEL_VOICE, perm::MENTION_EVERYONE));
+        assert!(!perm::has(perm::EVERYONE_DEFAULT, perm::MENTION_EVERYONE), "@everyone — без бита");
+        assert_eq!(perm::CATEGORY_BITS, perm::channel_bits(ChannelKind::Text) | perm::channel_bits(ChannelKind::Voice));
     }
 
     fn ov(allow: u32, deny: u32) -> perm::Overwrite {
@@ -1569,6 +1648,30 @@ mod tests {
         roundtrip(ServerEvent::LayoutChanged { server_id: 3, layout }, "layout_changed");
         roundtrip(ServerEvent::Voice { server_id: 3, roster: VoiceRoster { channel_id: 5, user_ids: vec![2] } }, "voice");
         roundtrip(ServerEvent::UserUpdated { user }, "user_updated");
+        roundtrip(
+            ServerEvent::NotifySettings {
+                setting: NotifySetting { kind: NotifyKind::Channel, target_id: 5, level: Some(NotifyLevel::Mentions), muted_until: Some(0), suppress_everyone: false },
+            },
+            "notify_settings",
+        );
+    }
+
+    /// Настройка уведомлений: минимальный JSON (старый клиент так не пишет, но поля с `default`) и snake_case.
+    #[test]
+    fn notify_setting_json() {
+        let s: NotifySetting = serde_json::from_str(r#"{"kind":"server","target_id":3}"#).unwrap();
+        assert_eq!((s.level, s.muted_until, s.suppress_everyone), (None, None, false));
+        assert_eq!(serde_json::to_string(&NotifyKind::Server).unwrap(), r#""server""#);
+        assert_eq!(serde_json::to_string(&NotifyKind::Channel).unwrap(), r#""channel""#);
+        assert_eq!(serde_json::to_string(&NotifyLevel::All).unwrap(), r#""all""#);
+        assert_eq!(serde_json::to_string(&NotifyLevel::Mentions).unwrap(), r#""mentions""#);
+        assert_eq!(serde_json::to_string(&NotifyLevel::None).unwrap(), r#""none""#);
+        let full: NotifySetting =
+            serde_json::from_str(r#"{"kind":"channel","target_id":5,"level":"none","muted_until":0,"suppress_everyone":true}"#).unwrap();
+        assert_eq!(
+            full,
+            NotifySetting { kind: NotifyKind::Channel, target_id: 5, level: Some(NotifyLevel::None), muted_until: Some(0), suppress_everyone: true }
+        );
     }
 
     #[test]
@@ -1592,7 +1695,35 @@ mod tests {
     fn perm_has() {
         assert!(perm::has(perm::ALL, perm::BAN));
         assert!(!perm::has(perm::INVITE, perm::KICK));
-        assert_eq!(perm::ALL, 0x3FFFF);
+        assert_eq!(perm::ALL, 0x7FFFF);
+    }
+
+    #[test]
+    fn mentions_everyone_rules() {
+        use super::mentions_everyone;
+        assert!(mentions_everyone("@все"));
+        assert!(mentions_everyone("привет @Everyone!"));
+        assert!(mentions_everyone("@here"));
+        assert!(mentions_everyone("перед сбором @ВСЕ, готовьтесь"));
+        assert!(!mentions_everyone("a@everyone.ru"));
+        assert!(!mentions_everyone("@everyones"));
+        assert!(!mentions_everyone("@всем"));
+        assert!(!mentions_everyone("@_все"));
+        assert!(!mentions_everyone("просто текст"));
+    }
+
+    /// Старый сервер не присылает `mention_everyone`; новый не присылает его в истории и ответах.
+    #[test]
+    fn message_without_mention_everyone_parses() {
+        let m: super::Message = serde_json::from_str(
+            r#"{"id":1,"channel_id":2,"author":{"id":3,"name":"a"},"content":"x","created_at":0}"#,
+        )
+        .unwrap();
+        assert_eq!(m.mention_everyone, None);
+        assert!(!serde_json::to_string(&m).unwrap().contains("mention_everyone"));
+        let live = super::Message { mention_everyone: Some(true), ..m };
+        let back: super::Message = serde_json::from_str(&serde_json::to_string(&live).unwrap()).unwrap();
+        assert_eq!(back.mention_everyone, Some(true));
     }
 
     #[test]
@@ -1659,6 +1790,7 @@ mod tests {
                 sticker: None,
                 quote,
                 reply_ping: true,
+                mention_everyone: None,
             };
             let event = ServerEvent::MessageCreated { message };
             let json = serde_json::to_string(&event).unwrap();

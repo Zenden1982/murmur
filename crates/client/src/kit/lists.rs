@@ -7,7 +7,7 @@ use crate::theme as t;
 
 /// Строка списка (канал, пункт меню): иконка, текст, справа — число/пометка. Высота 38, на всю ширину.
 pub fn row(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool) -> Response {
-    row_ex(ui, icon, text, active, trailing, enabled, 0, None)
+    row_ex(ui, icon, text, active, trailing, enabled, 0, None, false)
 }
 
 /// Бейдж-счётчик (непрочитанные, заявки): круг/пилюля акцентного цвета с обводкой цвета фона.
@@ -47,7 +47,7 @@ pub fn lock_mark(ui: &Ui, center: egui::Pos2, id: egui::Id, tip: &str, color: Co
 
 /// Строка списка с непрочитанными: `unread > 0` — имя ярче и жирнее, справа — бейдж с числом; `lock` — замок с подсказкой.
 #[allow(clippy::too_many_arguments)]
-pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool, unread: u32, lock: Option<&str>) -> Response {
+pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Option<&str>, enabled: bool, unread: u32, lock: Option<&str>, muted: bool) -> Response {
     let unread = if active { 0 } else { unread };
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), if enabled { Sense::click() } else { Sense::hover() });
@@ -56,15 +56,16 @@ pub fn row_ex(ui: &mut Ui, icon: &str, text: &str, active: bool, trailing: Optio
     let painter = ui.painter();
     let bg = if active { p.row_active } else { Color32::TRANSPARENT.lerp_to_gamma(p.row_hover, hover) };
     painter.rect_filled(rect, CornerRadius::same(R_ROW), bg);
-    let fg = if !enabled {
+    let fg = if !enabled || muted {
         p.text_faint
     } else if active || unread > 0 {
         p.text
     } else {
         p.text_muted.lerp_to_gamma(p.text, hover)
     };
-    let icon_font = if active { t::icon_fill(19.0) } else { t::font(19.0) };
-    let icon_c = if active { p.accent } else { fg };
+    let icon = if muted { egui_phosphor::fill::BELL_SLASH } else { icon };
+    let icon_font = if active || muted { t::icon_fill(19.0) } else { t::font(19.0) };
+    let icon_c = if active && !muted { p.accent } else { fg };
     painter.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, icon, icon_font, icon_c);
     let font = if active || unread > 0 { t::bold(15.0) } else { t::semibold(15.0) };
     // справа — замок, бейдж или подпись: имени остаётся место до них

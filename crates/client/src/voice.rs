@@ -2560,12 +2560,13 @@ impl Engine {
         };
         for publication in p.track_publications().values() {
             if publication.source() == TrackSource::Screenshare && publication.is_subscribed() {
-                if visible && w > 0 && h > 0 {
-                    publication.update_video_dimensions(TrackDimension(w, h));
-                }
                 if publication.is_enabled() != visible {
                     log::info!("трансляция {identity}: {}", if visible { "видна — поток включён" } else { "скрыта — поток на паузе" });
                     publication.set_enabled(visible);
+                }
+                // Обновление размера тоже отправляет SFU состояние enabled.
+                if visible && w > 0 && h > 0 {
+                    publication.update_video_dimensions(TrackDimension(w, h));
                 }
             }
         }

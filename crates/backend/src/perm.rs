@@ -178,7 +178,7 @@ pub struct DefaultRoles {
 pub const STANDARD_ROLES: [(&str, i32, u32, bool); 3] = [
     ("@everyone", 0, perm::EVERYONE_DEFAULT, true),
     ("Админ", 2, perm::ALL & !perm::ADMINISTRATOR, false),
-    ("Модератор", 1, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES, false),
+    ("Модератор", 1, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES | perm::MENTION_EVERYONE, false),
 ];
 
 pub async fn create_default_roles(tx: &mut sqlx::SqliteConnection, server_id: i64) -> AppResult<DefaultRoles> {
@@ -217,7 +217,7 @@ mod tests {
         MemberCtx { server_id: 1, user_id, role_ids: vec![], top_role_id: 0, position: if is_owner { i32::MAX } else { position }, perms, is_owner }
     }
 
-    const MOD: u32 = perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES;
+    const MOD: u32 = perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES | perm::MENTION_EVERYONE;
 
     #[test]
     fn hierarchy() {

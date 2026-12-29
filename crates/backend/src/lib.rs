@@ -21,6 +21,7 @@ mod friends;
 mod images;
 mod media;
 mod invites;
+mod notify_settings;
 mod profile;
 mod roles;
 pub mod search;

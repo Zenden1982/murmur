@@ -192,7 +192,7 @@ async fn new_server_has_everyone_admin_moderator() {
     assert_eq!(everyone.permissions, perm::EVERYONE_DEFAULT);
     assert!(srv.roles[..2].iter().all(|r| !r.is_everyone && r.color.is_none() && !r.hoist));
     assert_eq!(srv.roles[0].permissions, perm::ALL & !perm::ADMINISTRATOR);
-    assert_eq!(srv.roles[1].permissions, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES);
+    assert_eq!(srv.roles[1].permissions, perm::KICK | perm::BAN | perm::DISCONNECT | perm::MANAGE_MESSAGES | perm::MENTION_EVERYONE);
 }
 
 #[tokio::test]

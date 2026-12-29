@@ -72,14 +72,14 @@ impl Unread {
         self.map.get(&channel).map(|e| e.count).unwrap_or(0)
     }
 
-    /// Есть непрочитанное в текстовых каналах сервера.
-    pub fn server_has(&self, server: i64) -> bool {
-        self.map.values().any(|e| e.server == Some(server))
+    /// Есть непрочитанное среди подходящих текстовых каналов сервера.
+    pub fn server_has_where(&self, server: i64, include: impl Fn(i64) -> bool) -> bool {
+        self.map.iter().any(|(&ch, e)| e.server == Some(server) && include(ch))
     }
 
-    /// Всего непрочитанных сообщений в ЛС.
-    pub fn dm_total(&self) -> u32 {
-        self.map.values().filter(|e| e.server.is_none()).map(|e| e.count).sum()
+    /// Для бейджа исключаем заглушённые ЛС, сами счётчики остаются.
+    pub fn dm_total_where(&self, include: impl Fn(i64) -> bool) -> u32 {
+        self.map.iter().filter_map(|(&ch, e)| (e.server.is_none() && include(ch)).then_some(e.count)).sum()
     }
 }
 
@@ -107,6 +107,7 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
             sticker: None,
+            mention_everyone: None,
         }
     }
 
@@ -114,7 +115,7 @@ mod tests {
     fn counts_and_reads() {
         let mut u = Unread::default();
         u.set(vec![UnreadChannel { channel_id: 5, server_id: Some(1), count: 2, last_message_id: 10 }], &HashSet::new());
-        assert!(u.server_has(1));
+        assert!(u.server_has_where(1, |_| true));
         u.on_message(&msg(11, 5, 2), Some(1), Some(1));
         assert_eq!(u.count(5), 3);
         // повтор того же сообщения (дочитка после переподключения) не считается
@@ -122,7 +123,7 @@ mod tests {
         assert_eq!(u.count(5), 3);
         u.on_message(&msg(20, 7, 2), None, Some(1));
         u.on_message(&msg(21, 7, 2), None, Some(1));
-        assert_eq!(u.dm_total(), 2);
+        assert_eq!(u.dm_total_where(|_| true), 2);
         // прочитано на другом клиенте не всё — остаётся
         u.on_read(7, 20);
         assert_eq!(u.count(7), 2);
@@ -130,13 +131,27 @@ mod tests {
         assert_eq!(u.count(7), 0);
         // открыл канал — прочитан, на сервер уйдёт последнее
         u.mark_read(5);
-        assert!(!u.server_has(1));
+        assert!(!u.server_has_where(1, |_| true));
         assert_eq!(u.take_to_send(), vec![(5, 11)]);
         assert!(u.take_to_send().is_empty());
         // своё сообщение — всё прочитано
         u.on_message(&msg(30, 5, 2), Some(1), Some(1));
         u.on_message(&msg(31, 5, 1), Some(1), Some(1));
         assert_eq!(u.count(5), 0);
+    }
+
+    #[test]
+    fn badge_filters_preserve_counts_and_scope() {
+        let mut u = Unread::default();
+        for (ch, server) in [(1, Some(10)), (2, Some(20)), (3, None), (4, None)] {
+            u.on_message(&msg(1, ch, 2), server, Some(1));
+        }
+        u.on_message(&msg(2, 4, 2), None, Some(1));
+        assert!(!u.server_has_where(10, |ch| ch != 1));
+        assert!(u.server_has_where(20, |ch| ch != 1));
+        assert!(u.server_has_where(10, |_| true));
+        assert_eq!(u.dm_total_where(|ch| ch != 4), 1);
+        assert_eq!(u.dm_total_where(|_| true), 3);
     }
 
     #[test]
@@ -167,7 +182,7 @@ mod tests {
         u.on_message(&msg(12, 5, 2), Some(1), Some(1));
         u.forget(5);
         assert_eq!(u.count(5), 0);
-        assert!(!u.server_has(1));
+        assert!(!u.server_has_where(1, |_| true));
         assert!(u.take_to_send().is_empty());
     }
 }

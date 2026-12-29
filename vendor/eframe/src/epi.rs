@@ -150,6 +150,12 @@ impl CreationContext<'_> {
 
 /// Implement this trait to write apps that can be compiled for both web/wasm and desktop/native using [`eframe`](https://github.com/emilk/egui/tree/main/crates/eframe).
 pub trait App {
+    /// Request a UI pass on a hidden WGPU root to manage immediate child windows.
+    /// This does not show or paint the root window.
+    fn wants_hidden_ui(&self) -> bool {
+        false
+    }
+
     /// Called once before each call to [`Self::ui`],
     /// and additionally also called when the UI is hidden, but [`egui::Context::request_repaint`] was called.
     ///

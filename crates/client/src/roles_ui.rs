@@ -34,10 +34,16 @@ const fn pi(bit: u32, name: &'static str, desc: &'static str) -> PermInfo {
     PermInfo { bit, name, desc }
 }
 
+/// Старые серверы отклоняют незнакомый бит и в ролях, и в правах канала.
+pub fn visible_perms(list: &[PermInfo], supports_mentions: bool) -> impl Iterator<Item = &PermInfo> {
+    list.iter().filter(move |p| supports_mentions || p.bit != perm::MENTION_EVERYONE)
+}
+
 /// Права текстовых каналов (и в окне настроек канала).
 pub const TEXT: &[PermInfo] = &[
     pi(perm::READ_HISTORY, "Читать историю", "Видеть сообщения, отправленные раньше. Без этого права видны только новые, пока Murmur открыт."),
     pi(perm::SEND_MESSAGES, "Писать сообщения", "Отправлять сообщения, GIF из поиска и стикеры."),
+    pi(perm::MENTION_EVERYONE, "Упоминать @все", "Будить всех упоминанием @все, @everyone и @here. Без права такое упоминание никого не уведомляет."),
     pi(perm::ATTACH_FILES, "Прикреплять файлы", "Свои картинки и файлы. GIF из поиска и стикеры — без этого права."),
     pi(perm::ADD_REACTIONS, "Добавлять реакции", "Ставить новые реакции. Чтобы нажать на уже стоящую, достаточно права „Читать историю“."),
     pi(perm::MANAGE_MESSAGES, "Удалять чужие сообщения", "Удалять сообщения других участников."),
@@ -273,7 +279,7 @@ impl RolesTab {
         self.spawn(async move { Ev::Updated(rid, api.update_role(server, rid, &req).await.map_err(|e| e.message)) });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, model: &Model, api: &Api, server: i64) {
+    pub fn show(&mut self, ui: &mut Ui, model: &Model, api: &Api, server: i64, supports_mentions: bool) {
         let Some(s) = model.server(server) else { return };
         // тень: пока ждём ответов — всегда; после последнего — до первого изменения модели (или SHADOW_TTL)
         let now = Instant::now();
@@ -315,7 +321,7 @@ impl RolesTab {
                     area = area.vertical_scroll_offset(px);
                 }
                 area.show(ui, |ui| {
-                    self.editor(ui, model, api, server, &role);
+                    self.editor(ui, model, api, server, &role, supports_mentions);
                 });
             });
         });
@@ -422,7 +428,7 @@ impl RolesTab {
     }
 
     /// Правая колонка: правка выбранной роли.
-    fn editor(&mut self, ui: &mut Ui, model: &Model, api: &Api, server: i64, role: &Role) {
+    fn editor(&mut self, ui: &mut Ui, model: &Model, api: &Api, server: i64, role: &Role, supports_mentions: bool) {
         let p = t::p();
         let editable = model.can_edit_role(server, role.id);
         let w = ui.available_width();
@@ -495,7 +501,7 @@ impl RolesTab {
             ui.add_space(16.0);
             ui.label(RichText::new(group.to_uppercase()).font(t::bold(12.0)).color(p.text_faint));
             ui.add_space(2.0);
-            for info in list.iter() {
+            for info in visible_perms(list, supports_mentions) {
                 let block = bit_block(model, server, role, info.bit);
                 // у роли, которую не изменить, причина одна — сверху; у строк — только подсказка
                 let note = block.filter(|_| editable);
@@ -619,9 +625,16 @@ mod tests {
     #[test]
     fn groups_cover_every_bit_once() {
         let bits: Vec<u32> = GROUPS.iter().flat_map(|(_, g)| g.iter().map(|p| p.bit)).collect();
-        assert_eq!(bits.len(), 18);
+        assert_eq!(bits.len(), 19);
         assert_eq!(bits.iter().fold(0, |a, b| a | b), perm::ALL);
         assert_eq!(GROUPS.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec!["Общие", "Участники", "Текст", "Голос"]);
+    }
+
+    #[test]
+    fn old_servers_hide_only_mention_everyone() {
+        let mask = |supported| GROUPS.iter().flat_map(|(_, g)| visible_perms(g, supported)).fold(0, |a, p| a | p.bit);
+        assert_eq!(mask(true), perm::ALL);
+        assert_eq!(mask(false), perm::ALL & !perm::MENTION_EVERYONE);
     }
 
     #[test]

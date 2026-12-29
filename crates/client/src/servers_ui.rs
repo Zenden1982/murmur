@@ -359,7 +359,7 @@ impl ServersUi {
 
     /// Колонка значков. Возвращает выбранный сервер.
     /// `dm_open` — открыт личный диалог: активный сервер не подсвечивается.
-    pub fn column(&mut self, ui: &mut Ui, model: &Model, people: &People, unread: &crate::unread::Unread, dm_open: bool) -> Option<i64> {
+    pub fn column(&mut self, ui: &mut Ui, model: &Model, people: &People, lit: &std::collections::HashSet<i64>, dm_open: bool, menus: &mut crate::notify_menu::Menus<'_>) -> Option<i64> {
         let mut pick = None;
         let left = ui.max_rect().left();
         ui.vertical_centered(|ui| {
@@ -372,8 +372,10 @@ impl ServersUi {
                     (None, Some(c)) => kit::ServerMark::Colored(initials(&s.name), c),
                     (None, None) => kit::ServerMark::Letter(initials(&s.name)),
                 };
-                let resp = kit::server_icon(ui, &mark, active, &s.name);
-                if active || resp.hovered() || unread.server_has(s.id) {
+                let tip = menus.rail_tip(proto::NotifyKind::Server, s.id, &s.name);
+                let resp = kit::server_icon(ui, &mark, active, &tip);
+                menus.rail(ui, &resp, proto::NotifyKind::Server, s.id);
+                if active || resp.hovered() || lit.contains(&s.id) {
                     // полоска слева: у активного — высокая, при наведении — короткая, непрочитанное — точка
                     let h = if active { 36.0 } else if resp.hovered() { 18.0 } else { 8.0 };
                     let r = Rect::from_center_size(pos2(left + 2.0, resp.rect.center().y), vec2(4.0, h));

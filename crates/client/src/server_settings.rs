@@ -246,7 +246,7 @@ impl ServerSettings {
         }
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, model: &Model, people: &People) {
+    pub fn ui(&mut self, ctx: &egui::Context, model: &Model, people: &People, supports_mentions: bool) {
         let Some(server) = self.server else { return };
         // сервер пропал (удалили, выгнали) — закрыть
         let Some(s) = model.server(server).cloned() else {
@@ -301,7 +301,7 @@ impl ServerSettings {
                 ui.vertical(|ui| {
                     // у «Ролей» — свои прокрутки у списка и у правки
                     if self.tab == Tab::Roles {
-                        self.roles.show(ui, model, &self.api, server);
+                        self.roles.show(ui, model, &self.api, server, supports_mentions);
                         return;
                     }
                     egui::ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| match self.tab {

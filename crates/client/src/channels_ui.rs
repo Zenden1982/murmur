@@ -163,6 +163,7 @@ pub struct ListCtx<'a> {
     pub open_text: Option<i64>,
     /// Непрочитанные сообщения.
     pub unread: &'a crate::unread::Unread,
+    pub mentions: &'a std::collections::HashMap<i64, u32>,
     /// Свёрнутые категории (настройки).
     pub collapsed: &'a mut Vec<i64>,
 }
@@ -309,7 +310,7 @@ impl ChannelsUi {
     // ------------------------------------------------------------ список
 
     /// Список каналов активного сервера. Возвращает выбор и (если перетащили) новую раскладку.
-    pub fn list(&mut self, ui: &mut Ui, cx: ListCtx) -> (Option<Pick>, Option<Moved>) {
+    pub fn list(&mut self, ui: &mut Ui, cx: ListCtx, menus: &mut crate::notify_menu::Menus<'_>) -> (Option<Pick>, Option<Moved>) {
         let mut pick = None;
         let mut moved = None;
         let Some(server) = cx.model.active else { return (None, None) };
@@ -363,13 +364,13 @@ impl ChannelsUi {
                 if collapsed {
                     // свёрнута — показать только канал, где я сейчас, и открытый текстовый
                     for ch in chans.iter().filter(|ch| cx.my_voice.is_some_and(|(id, _)| id == ch.id) || cx.open_text == Some(ch.id)) {
-                        self.channel_row(ui, ch, &cx, manage, &mut pick, &mut drop);
+                        self.channel_row(ui, ch, &cx, manage, &mut pick, &mut drop, menus);
                     }
                     continue;
                 }
             }
             for ch in chans {
-                self.channel_row(ui, ch, &cx, manage, &mut pick, &mut drop);
+                self.channel_row(ui, ch, &cx, manage, &mut pick, &mut drop, menus);
             }
             // зона «в конец группы» (видна только при перетаскивании)
             if manage && egui::DragAndDrop::has_payload_of_type::<i64>(ui.ctx()) {
@@ -473,7 +474,8 @@ impl ChannelsUi {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    fn channel_row(&mut self, ui: &mut Ui, ch: &Channel, cx: &ListCtx, manage: bool, pick: &mut Option<Pick>, drop: &mut Option<(i64, DropTarget)>) {
+    #[allow(clippy::too_many_arguments)]
+    fn channel_row(&mut self, ui: &mut Ui, ch: &Channel, cx: &ListCtx, manage: bool, pick: &mut Option<Pick>, drop: &mut Option<(i64, DropTarget)>, menus: &mut crate::notify_menu::Menus<'_>) {
         let voice = ch.kind == ChannelKind::Voice;
         let here = cx.my_voice.is_some_and(|(id, _)| id == ch.id);
         let roster = cx.model.in_voice(ch.id);
@@ -487,8 +489,12 @@ impl ChannelsUi {
             _ => None,
         };
         let (icon, active) = if voice { (ph::SPEAKER_HIGH, here) } else { (ph::HASH, cx.open_text == Some(ch.id)) };
-        let unread = if voice { 0 } else { cx.unread.count(ch.id) };
-        let mut resp = kit::row_ex(ui, icon, &ch.name, active, trailing.as_deref(), !full && !no_connect, unread, ch.private.then_some("Закрытый канал"));
+        let until = if voice { None } else { menus.prefs.channel_muted_until(Some(ch.server_id), ch.id, menus.now) };
+        let unread = if voice { 0 } else if until.is_some() { cx.mentions.get(&ch.id).copied().unwrap_or(0) } else { cx.unread.count(ch.id) };
+        let mut resp = kit::row_ex(ui, icon, &ch.name, active, trailing.as_deref(), !full && !no_connect, unread, ch.private.then_some("Закрытый канал"), until.is_some());
+        if let Some(text) = crate::notify_prefs::muted_until_text(until, menus.now) {
+            resp = resp.on_hover_text(format!("Заглушено {text}"));
+        }
         // выбранный канал — полоска цвета сервера, непрочитанный — короткая белая
         let left = resp.rect.left() - 6.0;
         if active {
@@ -518,12 +524,21 @@ impl ChannelsUi {
         }
         let obj = AccessObject::Channel(ch.id);
         let items = menu_items(cx.model, ch.server_id, obj);
-        if !items.is_empty() {
+        let notify = !voice && menus.enabled();
+        if notify || !items.is_empty() {
             if !manage {
                 // приглушённая строка сама на нажатия не отвечает
                 resp = resp.interact(Sense::click());
             }
-            resp.context_menu(|ui| self.object_menu(ui, ch.server_id, obj, &ch.name, &items, pick));
+            egui::Popup::context_menu(&resp).id(ui.id().with(("channel-menu", ch.id))).show(|ui| {
+                if notify {
+                    menus.channel(ui, ch.id);
+                    if !items.is_empty() {
+                        ui.separator();
+                    }
+                }
+                self.object_menu(ui, ch.server_id, obj, &ch.name, &items, pick);
+            });
         }
         if resp.clicked() && !full && !no_connect {
             *pick = Some(if voice { Pick::Voice(ch.clone()) } else { Pick::Text(ch.id) });

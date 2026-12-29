@@ -58,6 +58,12 @@ impl std::error::Error for ApiError {}
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Старые серверы возвращают 404 без JSON. Ошибку API на том же статусе нужно показать.
+fn notify_settings_404(body: &[u8]) -> ApiResult<Option<Vec<proto::NotifySetting>>> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { return Ok(None) };
+    Err(humanize(StatusCode::NOT_FOUND, serde_json::from_value(value).ok()))
+}
+
 /// Переводит ответ сервера с ошибкой в понятный текст (сервер шлёт английские сообщения).
 fn humanize(status: StatusCode, body: Option<ErrorBody>) -> ApiError {
     let (code, server_msg) = match body {
@@ -421,6 +427,18 @@ impl Api {
         self.call::<(), _>(Method::GET, "/unread", None).await
     }
 
+    pub async fn get_notify_settings(&self) -> ApiResult<Option<Vec<proto::NotifySetting>>> {
+        let resp = self.request(Method::GET, "/notify-settings").send().await.map_err(ApiError::network)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return notify_settings_404(&resp.bytes().await.map_err(ApiError::network)?);
+        }
+        Self::decode(resp).await.map(Some)
+    }
+
+    pub async fn put_notify_setting(&self, setting: &proto::NotifySetting) -> ApiResult<()> {
+        self.call(Method::PUT, "/notify-settings", Some(setting)).await
+    }
+
     /// Канал прочитан до сообщения включительно.
     pub async fn mark_read(&self, channel_id: i64, message_id: i64) -> ApiResult<()> {
         self.call(Method::POST, &format!("/channels/{channel_id}/read"), Some(&proto::ReadRequest { message_id })).await
@@ -755,6 +773,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn notify_settings_only_non_json_404_means_old_server() {
+        assert!(notify_settings_404(b"").unwrap().is_none());
+        assert!(notify_settings_404(b"Not Found").unwrap().is_none());
+        assert!(notify_settings_404(b"{}").is_err());
+        assert_eq!(notify_settings_404(br#"{"error":"not_found","message":"missing"}"#).unwrap_err().code, "not_found");
+    }
 
     #[test]
     fn invite_normalization() {

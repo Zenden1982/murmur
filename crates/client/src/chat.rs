@@ -1,9 +1,10 @@
 //! Текстовый чат (фаза 7, вариант A): история каналов с подгрузкой, новые сообщения в реальном времени (SSE),
 //! картинки — Ctrl+V, перетаскивание, кнопка. Всё сетевое — в tokio, результаты — в UI через канал.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::{Datelike, Local, TimeZone};
@@ -424,13 +425,41 @@ struct Refresh {
     reacted: HashSet<i64>,
 }
 
+/// Отдельный счётчик на каждое подключение. После reset старые отправители
+/// не могут изменить длину новой очереди, даже если ещё завершают запрос.
+#[derive(Clone)]
+struct EventSender {
+    tx: std_mpsc::Sender<Ev>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl EventSender {
+    fn channel() -> (Self, std_mpsc::Receiver<Ev>) {
+        let (tx, rx) = std_mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        #[cfg(feature = "diag")]
+        crate::diag_mem::watch_chat_queue(&pending);
+        (Self { tx, pending }, rx)
+    }
+
+    fn send(&self, ev: Ev) -> Result<(), ()> {
+        // Получатель может забрать событие до возврата из send.
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(ev).map_err(|_| {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+        })
+    }
+}
+
 pub struct Chat {
     pub(crate) spoilers: crate::markup_ui::Spoilers,
     rt: tokio::runtime::Handle,
     ctx: egui::Context,
     api: Api,
-    tx: std_mpsc::Sender<Ev>,
+    tx: EventSender,
     rx: std_mpsc::Receiver<Ev>,
+    /// Готовые картинки из запросов, начатых до сворачивания. Загружаем в egui только в UI.
+    deferred_images: VecDeque<Ev>,
     logs: HashMap<i64, Log>,
     drafts: HashMap<i64, Draft>,
     /// Каналы без права читать историю (`Model::live_only`).
@@ -548,13 +577,14 @@ pub struct Chat {
 impl Chat {
     pub fn new(rt: tokio::runtime::Handle, ctx: egui::Context, api: Api) -> Self {
         let gif_picker = crate::gif_picker::GifPicker::new(rt.clone(), ctx.clone(), api.clone());
-        let (tx, rx) = std_mpsc::channel();
+        let (tx, rx) = EventSender::channel();
         Self {
             rt,
             ctx,
             api,
             tx,
             rx,
+            deferred_images: VecDeque::new(),
             logs: HashMap::new(),
             spoilers: Default::default(),
             drafts: HashMap::new(),
@@ -766,9 +796,10 @@ impl Chat {
         if let Some(h) = self.stream.take() {
             h.abort();
         }
-        let (tx, rx) = std_mpsc::channel();
+        let (tx, rx) = EventSender::channel();
         self.tx = tx;
         self.rx = rx;
+        self.deferred_images.clear();
         self.logs.clear();
         self.spoilers = Default::default();
         self.drafts.clear();
@@ -1358,13 +1389,50 @@ impl Chat {
 
     // ------------------------------------------------------------ события
 
-    /// Следующее событие сервера. Остальное (ответы, картинки) разбирается здесь же, строго по порядку очереди:
-    /// приложение сверяет событие с моделью, отдаёт в `on_server`, применяет к модели и только потом берёт следующее.
-    pub fn next_event(&mut self) -> Option<ServerEvent> {
+    pub fn pending_events(&self) -> usize {
+        self.tx.pending.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn next_event(&mut self) -> Option<ServerEvent> {
+        let mut remaining = usize::MAX;
+        self.next_event_budgeted(&mut remaining)
+    }
+
+    pub fn next_event_budgeted(&mut self, remaining: &mut usize) -> Option<ServerEvent> {
+        self.poll_event(remaining, true)
+    }
+
+    pub fn next_event_logic(&mut self, remaining: &mut usize) -> Option<ServerEvent> {
+        self.poll_event(remaining, false)
+    }
+
+    /// События сервера и ответы обрабатываются по порядку, с общим бюджетом на тик.
+    /// Без UI откладываем только загрузки текстур. При возврате они проходят те же
+    /// проверки запроса и поколения, что и при обычной доставке.
+    fn poll_event(&mut self, remaining: &mut usize, allow_textures: bool) -> Option<ServerEvent> {
         loop {
             // после каждого ответа и события: любое могло начать ленту заново
             self.restart_refreshes();
-            let Ok(ev) = self.rx.try_recv() else { break };
+            if *remaining == 0 {
+                let waiting = if allow_textures { 0 } else { self.deferred_images.len() };
+                if self.pending_events() > waiting {
+                    self.ctx.request_repaint();
+                }
+                break;
+            }
+            let ev = if allow_textures && let Some(ev) = self.deferred_images.pop_front() {
+                ev
+            } else {
+                let Ok(ev) = self.rx.try_recv() else { break };
+                ev
+            };
+            *remaining -= 1;
+            if !allow_textures && matches!(ev, Ev::Image { .. } | Ev::Anim { .. } | Ev::Attach { .. }) {
+                self.deferred_images.push_back(ev);
+                continue;
+            }
+            self.tx.pending.fetch_sub(1, Ordering::Relaxed);
             match ev {
                 Ev::History { channel, generation, mode, res } => {
                     if generation == self.generation(channel) {
@@ -3893,7 +3961,7 @@ fn day_separator(ui: &mut Ui, ts: i64) {
 
 // ------------------------------------------------------------ поток событий (SSE)
 
-async fn run_stream(api: Api, tx: std_mpsc::Sender<Ev>, ctx: egui::Context) {
+async fn run_stream(api: Api, tx: EventSender, ctx: egui::Context) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let send = |ev: Ev| {
@@ -4260,6 +4328,7 @@ mod tests {
             attachments: vec![],
             reactions: Vec::new(),
             sticker: None,
+            mention_everyone: None,
         }
     }
 
@@ -4328,6 +4397,71 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let chat = Chat::new(rt.handle().clone(), egui::Context::default(), Api::new("http://127.0.0.1:9", None));
         (rt, chat)
+    }
+
+    #[test]
+    fn event_budget_counts_internal_replies_and_preserves_call_order() {
+        let (_rt, mut c) = chat();
+        let call = proto::CallInfo { channel_id: 7, caller_id: 3, started_at: 100, ringing: true, participants: vec![3] };
+        c.tx.send(Ev::Server(ServerEvent::Call { channel_id: 7, call: Some(call) })).unwrap();
+        c.tx.send(Ev::Notice("a".into())).unwrap();
+        c.tx.send(Ev::Notice("b".into())).unwrap();
+        c.tx.send(Ev::Server(ServerEvent::Call { channel_id: 7, call: None })).unwrap();
+        c.tx.send(Ev::Server(ServerEvent::Hello)).unwrap();
+        assert_eq!(c.pending_events(), 5);
+        let mut budget = 2;
+        assert!(matches!(c.next_event_logic(&mut budget), Some(ServerEvent::Call { call: Some(_), .. })));
+        assert!(c.next_event_logic(&mut budget).is_none());
+        assert_eq!(budget, 0);
+        assert_eq!(c.pending_events(), 3);
+        assert_eq!(c.notice.as_ref().unwrap().0, "a");
+        budget = 2;
+        assert!(matches!(c.next_event_logic(&mut budget), Some(ServerEvent::Call { call: None, .. })));
+        assert_eq!(c.notice.as_ref().unwrap().0, "b");
+        assert!(c.next_event_logic(&mut budget).is_none());
+        assert!(matches!(c.next_event(), Some(ServerEvent::Hello)));
+        assert_eq!(c.pending_events(), 0);
+    }
+
+    #[test]
+    fn logic_defers_image_once_without_blocking_live_messages() {
+        let (_rt, mut c) = chat();
+        c.images.insert(50, Img::Loading(1));
+        c.tx.send(Ev::Image { id: 50, req: 1, res: Ok((image(), None)) }).unwrap();
+        c.tx.send(Ev::Server(ServerEvent::MessageCreated { message: msg(42) })).unwrap();
+        let mut budget = 2;
+        assert!(matches!(c.next_event_logic(&mut budget), Some(ServerEvent::MessageCreated { message }) if message.id == 42));
+        assert_eq!(budget, 0);
+        budget = 1;
+        assert!(c.next_event_logic(&mut budget).is_none());
+        assert_eq!(budget, 1, "отложенное не обрабатываем снова в фоне");
+        assert_eq!(c.pending_events(), 1);
+        assert!(matches!(c.images.get(&50), Some(Img::Loading(1))));
+        assert!(c.next_event_budgeted(&mut budget).is_none());
+        assert_eq!(budget, 0);
+        assert!(matches!(c.images.get(&50), Some(Img::Ready(_))));
+        assert_eq!(c.pending_events(), 0);
+        assert!(c.next_event().is_none());
+    }
+
+    #[test]
+    fn deferred_images_recheck_request_and_reset_isolates_inflight_senders() {
+        let (_rt, mut c) = chat();
+        let old = c.tx.clone();
+        c.images.insert(50, Img::Loading(1));
+        old.send(Ev::Image { id: 50, req: 1, res: Ok((image(), None)) }).unwrap();
+        let mut budget = 2;
+        assert!(c.next_event_logic(&mut budget).is_none());
+        c.images.insert(50, Img::Loading(2));
+        assert!(c.next_event().is_none());
+        assert!(matches!(c.images.get(&50), Some(Img::Loading(2))));
+        old.send(Ev::Image { id: 50, req: 2, res: Ok((image(), None)) }).unwrap();
+        assert!(c.next_event_logic(&mut budget).is_none());
+        assert_eq!(c.pending_events(), 1);
+        c.reset();
+        assert!(old.send(Ev::Server(ServerEvent::Hello)).is_err());
+        assert_eq!(c.pending_events(), 0);
+        assert!(c.next_event().is_none());
     }
 
     fn with_att(id: i64, att: i64) -> Message {

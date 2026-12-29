@@ -200,7 +200,8 @@ async fn unknown_bits_rejected() {
     let t = setup().await;
     let (srv, [o, ..]) = crew(&t).await;
     let r = create_ok(&t, &o.0, srv.id, "x").await;
-    assert_eq!(patch(&t, &o.0, srv.id, r.id, json!({"permissions": 1u32 << 18})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    // 1 << 18 — теперь право MENTION_EVERYONE; за пределами ALL битов нет
+    assert_eq!(patch(&t, &o.0, srv.id, r.id, json!({"permissions": 1u32 << 19})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

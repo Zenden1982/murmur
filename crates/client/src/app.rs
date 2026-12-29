@@ -299,8 +299,8 @@ pub struct App {
     pip_w: f32,
     /// Канал звонка, в котором плеер сбрасывался (новый вход → снова показывать).
     pip_chan: Option<i64>,
-    /// Murmur неактивен с этого момента (для переезда плеера в окно ОС).
-    pip_away: Option<Instant>,
+    /// Снимок для прохода только с PiP, без скрытой сцены.
+    hidden_voice: Option<VoiceState>,
     /// Ширина окна ОС с плеером.
     pip_win_w: f32,
     /// «Смотреть» нажато, движок ещё не подтвердил (фокус не сбрасывать).
@@ -337,6 +337,7 @@ pub struct App {
     /// Групповой звонок, о котором уже уведомили.
     notified_group: Option<i64>,
     unread: crate::unread::Unread,
+    notifications: crate::notify_sync::NotifySync,
     /// Звонок в ЛС: с какого момента я в нём один и никто не звонит (через несколько секунд — выйти).
     call_alone_since: Option<Instant>,
     /// Когда последний раз играл звонок / гудок.
@@ -440,6 +441,8 @@ impl App {
         };
         push_gate(&settings);
         let video = VideoHub::new(&ctx);
+        #[cfg(feature = "diag")]
+        crate::diag_mem::start(ctx.clone(), video.clone());
         let chat = Chat::new(rt.handle().clone(), ctx.clone(), api.clone());
         let people = People::new(rt.handle().clone(), ctx.clone(), api.clone());
         let friends = crate::friends::Friends::new(rt.handle().clone(), ctx.clone(), api.clone());
@@ -549,7 +552,7 @@ impl App {
             pip_pos: pip_panel.map(|(x, y, _)| pos2(x, y)),
             pip_w: pip_panel.map_or(320.0, |(_, _, w)| w),
             pip_chan: None,
-            pip_away: None,
+            hidden_voice: None,
             pip_win_w: pip_window.map_or(400.0, |(_, _, w)| w),
             watch_pending: None,
             chat,
@@ -571,6 +574,7 @@ impl App {
             call_picker: None,
             notified_group: None,
             unread: Default::default(),
+            notifications: Default::default(),
             call_alone_since: None,
             ring_at: None,
             last_call: None,
@@ -732,6 +736,7 @@ impl App {
             attachments: Vec::new(),
             reactions: if id == 2 { vec![proto::Reaction { name: "fire".into(), users: vec![1, 2] }, proto::Reaction { name: "+1".into(), users: vec![3] }, proto::Reaction { name: "🦆".into(), users: vec![2] }] } else { Vec::new() },
             sticker: None,
+            mention_everyone: None,
         };
         if let Some(n) = std::env::var("MURMUR_DEMO_MSGS").ok().and_then(|v| v.parse::<i64>().ok()) {
             let texts = ["Туттуру!", "Го в катку через 5 минут? 😎🎮 Кто не придёт — тот 🐢.", "Я после пар, часов в восемь, а потом ещё надо сделать лабораторную по физике и сходить в магазин за хлебом и молоком, так что не ждите.", "🔥🔥"];
@@ -1002,6 +1007,10 @@ impl App {
             self.profile_saves = Default::default();
             self.profile_save_state = Default::default();
         }
+        if self.me.is_none() && !self.demo {
+            self.notifications.reload();
+            self.notifications.poll(&self.api, &self.rt, &self.ctx);
+        }
         self.model.me = Some(user.id);
         self.chat.set_me(user.id);
         self.chat.set_recent_emoji(self.settings.recent_emoji.clone());
@@ -1023,6 +1032,8 @@ impl App {
         self.groupcalls.set_api(api.clone());
         self.call_picker = None;
         self.unread = Default::default();
+        self.notifications = Default::default();
+        self.mention_counts.clear();
         self.servers.set_api(api.clone());
         self.channel_list.set_api(api.clone());
         self.server_settings.set_api(api.clone());
@@ -1200,7 +1211,7 @@ impl App {
                 }
                 Msg::Summon(res) => {
                     if let Err(e) = res {
-                        self.summon_error = Some(e);
+                        self.summon_error = Some(format!("Не удалось позвать: {e}"));
                     }
                 }
                 Msg::Rename(res) => match res {
@@ -1245,7 +1256,7 @@ impl App {
     }
 
     /// Новое сообщение (канал сервера или ЛС): непрочитанные, звук ЛС.
-    fn on_message(&mut self, m: &proto::Message) {
+    fn on_message(&mut self, m: &proto::Message, focused: bool) {
         let me = self.me.as_ref().map(|u| u.id);
         let dm = self.dms.on_message(m);
         let server = if dm {
@@ -1262,18 +1273,21 @@ impl App {
             self.mention_counts.remove(&m.channel_id);
             return;
         }
-        let focused = self.ctx.input(|i| i.focused);
         let open = matches!(self.view, View::Dm(id) | View::Text(id) if id == m.channel_id);
         if crate::notify::watching(open, focused, self.chat.is_away(m.channel_id)) {
             return; // смотрю прямо сейчас
         }
         let dm = server.is_none();
         let reply = !dm && m.reply_ping;
-        let mention = !dm && self.me.as_ref().is_some_and(|u| crate::notify::mentions(m, u));
-        if !crate::notify::wants(dm, mention, reply, self.settings.notify_dm, self.settings.notify_mention) {
+        let enabled = if dm { self.settings.notify_dm } else { self.settings.notify_mention };
+        if !enabled {
             return;
         }
-        if mention || reply {
+        let hit = if dm { Default::default() } else { crate::notify::hit(m, self.me.as_ref(), reply) };
+        let Some(alert) = self.notifications.prefs.decide(server, m.channel_id, hit, chrono::Utc::now().timestamp()) else {
+            return;
+        };
+        if alert.mention {
             *self.mention_counts.entry(m.channel_id).or_insert(0) += 1;
         }
         if self.settings.dnd.active(self.streaming_now) {
@@ -1294,6 +1308,10 @@ impl App {
         }
     }
 
+    fn dm_badge(&self, now: i64) -> u32 {
+        self.unread.dm_total_where(|id| !self.notifications.prefs.channel_muted(None, id, now))
+    }
+
     /// Клик по toast — открыть чат; число на значке в панели задач.
     fn sync_notifications(&mut self) {
         if let Some(tag) = crate::notify::take_click() {
@@ -1310,8 +1328,12 @@ impl App {
         }
         let unread = &self.unread;
         self.mention_counts.retain(|ch, _| unread.count(*ch) > 0);
+        let now = chrono::Utc::now().timestamp();
+        if let Some(until) = self.notifications.prefs.next_expiry(now) {
+            self.ctx.request_repaint_after(Duration::from_secs((until - now) as u64));
+        }
         let n = if self.settings.notify_badge && self.screen == Screen::Main {
-            self.unread.dm_total() + self.mention_counts.values().sum::<u32>()
+            self.dm_badge(now) + self.mention_counts.values().sum::<u32>()
         } else {
             0
         };
@@ -1350,7 +1372,7 @@ impl App {
     }
 
     /// Звонки в ЛС: окно входящего, звонок/гудки, выход из звонка, где больше никого нет.
-    fn ui_calls(&mut self, ui: &mut Ui, vs: &VoiceState) {
+    fn process_calls(&mut self, ui: Option<&Ui>, vs: &VoiceState) {
         use crate::sounds::Sound;
         let Some(me) = self.me.as_ref().map(|u| u.id) else { return };
         let in_call = vs.channel.as_ref().filter(|c| crate::dms::is_dm(c) && vs.conn != Conn::Idle).map(|c| c.id);
@@ -1372,6 +1394,9 @@ impl App {
         });
         self.streaming_now = vs.stream.is_some();
         let dnd = self.settings.dnd.active(self.streaming_now);
+        if self.groupcalls.incoming(me, group_in).is_none() {
+            self.notified_group = None;
+        }
         let incoming = self.dms.incoming(me).filter(|d| Some(d.id) != in_call).map(|d| d.id);
         if incoming.is_none() {
             self.notified_call = None;
@@ -1381,7 +1406,7 @@ impl App {
                 self.ring(Sound::Ring, Duration::from_millis(2600));
                 if self.notified_call != Some(dm.id) {
                     self.notified_call = Some(dm.id);
-                    if !ui.ctx().input(|i| i.focused) {
+                    if !ui.is_some_and(|ui| ui.input(|i| i.focused)) {
                         if self.settings.notify_toast {
                             let who = dm.user.shown_name().to_string();
                             self.notifier.toast(&who, "Входящий звонок", &format!("dm:{}", dm.id));
@@ -1392,6 +1417,7 @@ impl App {
                     }
                 }
             }
+            let Some(ui) = ui else { return };
             match crate::dms::incoming_window(ui.ctx(), &self.people, &dm) {
                 Some(true) => {
                     self.join_voice(crate::dms::call_channel(&dm));
@@ -1413,7 +1439,7 @@ impl App {
                 self.ring(Sound::Ring, Duration::from_millis(2600));
                 if self.notified_group != Some(gc.id) {
                     self.notified_group = Some(gc.id);
-                    if !ui.ctx().input(|i| i.focused) {
+                    if !ui.is_some_and(|ui| ui.input(|i| i.focused)) {
                         let who = self.people.by_identity(&gc.host_id.to_string()).map(|u| u.shown_name().to_string()).unwrap_or_else(|| "Групповой звонок".into());
                         if self.settings.notify_toast {
                             self.notifier.toast(&who, "Зовёт в групповой звонок", &format!("call:{}", gc.id));
@@ -1424,6 +1450,7 @@ impl App {
                     }
                 }
             }
+            let Some(ui) = ui else { return };
             let host = self
                 .people
                 .by_identity(&gc.host_id.to_string())
@@ -1450,9 +1477,7 @@ impl App {
         } else {
             self.ring_at = None;
         }
-        if self.groupcalls.incoming(me, group_in).is_none() {
-            self.notified_group = None;
-        }
+        let Some(ui) = ui else { return };
         self.ui_call_picker(ui.ctx());
         if let Some(e) = self.groupcalls.error.clone() {
             egui::Area::new(egui::Id::new("group-call-error")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 70.0)).show(ui.ctx(), |ui| {
@@ -2024,8 +2049,12 @@ impl App {
         self.sync_focus(ui, &vs);
         self.speech_repaint(ui, &vs);
         self.ui_remote(ui.ctx(), &vs);
+        self.tick_pip(ui.ctx(), &vs, ui.input(|i| i.viewport().focused == Some(false)));
         if self.fullscreen {
             self.ui_fullscreen(ui, &vs);
+            if self.pip.window() {
+                self.ui_pip(ui, &vs);
+            }
             self.report_views(&vs);
             return;
         }
@@ -2162,10 +2191,10 @@ impl App {
         self.ui_profile_card(ui.ctx(), &vs);
         self.ui_summon(ui, &vs);
         self.ui_status_edit(ui.ctx());
-        self.ui_calls(ui, &vs);
+        self.process_calls(Some(ui), &vs);
         self.channel_list.dialogs(ui.ctx(), &self.model);
-        self.server_settings.ui(ui.ctx(), &self.model, &self.people);
-        self.channel_settings.ui(ui.ctx(), &self.model, &self.people);
+        self.server_settings.ui(ui.ctx(), &self.model, &self.people, self.notifications.prefs.supported == Some(true));
+        self.channel_settings.ui(ui.ctx(), &self.model, &self.people, self.notifications.prefs.supported == Some(true));
         self.ui_avatar_crop(ui.ctx());
         if self.settings_open {
             self.ui_settings(ui, &vs);
@@ -2457,6 +2486,14 @@ impl App {
     }
 
     fn ui_sidebar(&mut self, ui: &mut Ui, vs: &VoiceState) {
+        let now = chrono::Utc::now().timestamp();
+        let prefs = &self.notifications.prefs;
+        let lit = self.model.servers.iter().map(|s| s.id).filter(|&server| {
+            self.unread.server_has_where(server, |id| {
+                self.mention_counts.contains_key(&id) || !prefs.channel_muted(Some(server), id, now)
+            })
+        }).collect();
+        let mut change = None;
         egui::Panel::left("servers")
             .exact_size(servers_ui::COLUMN_W)
             .resizable(false)
@@ -2466,26 +2503,36 @@ impl App {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(12.0);
-                        let badge = self.friends.incoming() + self.unread.dm_total() as usize;
+                        let badge = self.friends.incoming() + self.dm_badge(now) as usize;
                         if crate::friends::rail_button(ui, badge, self.view == View::Friends) {
                             self.view = View::Friends;
+                        }
+                        if group_call_in_rail(vs).is_some()
+                            && crate::dms::group_rail_button(ui, vs.peers.len(), self.view == View::Voice)
+                        {
+                            self.view = View::Voice;
                         }
                         let open_dm = match self.view {
                             View::Dm(id) => Some(id),
                             _ => None,
                         };
-                        if let Some(id) = self.dms.rail(ui, &self.people, &self.unread, open_dm) {
+                        let mut menus = crate::notify_menu::Menus { prefs: &self.notifications.prefs, now, change: &mut change };
+                        if let Some(id) = self.dms.rail(ui, &self.people, &self.unread, open_dm, &mut menus) {
                             self.view = View::Dm(id);
                         }
                         ui.add_space(6.0);
                         let (r, _) = ui.allocate_exact_size(vec2(32.0, 2.0), Sense::hover());
                         ui.painter().hline(r.x_range(), r.center().y, Stroke::new(2.0, t::p().border));
                     });
-                    if let Some(id) = self.servers.column(ui, &self.model, &self.people, &self.unread, matches!(self.view, View::Dm(_) | View::Friends)) {
+                    let mut menus = crate::notify_menu::Menus { prefs: &self.notifications.prefs, now, change: &mut change };
+                    if let Some(id) = self.servers.column(ui, &self.model, &self.people, &lit, matches!(self.view, View::Dm(_) | View::Friends), &mut menus) {
                         self.select_server(id);
                     }
                 });
             });
+        if let Some(setting) = change {
+            self.save_notification(setting);
+        }
         egui::Panel::left("side")
             .exact_size(260.0)
             .resizable(false)
@@ -2541,6 +2588,12 @@ impl App {
             });
     }
 
+    fn save_notification(&mut self, setting: proto::NotifySetting) {
+        self.notifications.change(setting);
+        self.notifications.poll(&self.api, &self.rt, &self.ctx);
+        self.ctx.request_repaint();
+    }
+
     fn ui_channel_list(&mut self, ui: &mut Ui, vs: &VoiceState) {
         if self.model.active.is_none() {
             self.ui_channel_list_plain(ui, vs);
@@ -2561,9 +2614,15 @@ impl App {
             my_voice,
             open_text,
             unread: &self.unread,
+            mentions: &self.mention_counts,
             collapsed: &mut self.settings.collapsed_categories,
         };
-        let (pick, moved) = self.channel_list.list(ui, cx);
+        let mut change = None;
+        let mut menus = crate::notify_menu::Menus { prefs: &self.notifications.prefs, now: chrono::Utc::now().timestamp(), change: &mut change };
+        let (pick, moved) = self.channel_list.list(ui, cx, &mut menus);
+        if let Some(setting) = change {
+            self.save_notification(setting);
+        }
         if self.settings.collapsed_categories != before {
             self.settings.save();
         }
@@ -2647,32 +2706,148 @@ impl App {
         }
     }
 
-    /// Мини-плеер трансляции: плавающая панель внутри Murmur, а когда окно Murmur неактивно (свёрнуто, в трее, вы в другой
-    /// программе) дольше `PIP_AWAY` — отдельное окно ОС. Нужен, пока выбранный стрим не виден на сцене (или включён вручную).
+    // Один бюджет на весь тик, включая ответы API и картинки внутри Chat.
+    fn process_events(&mut self, hidden: bool) {
+        let focused = !hidden && self.ctx.input(|i| i.focused);
+        let mut remaining = 64;
+        while let Some(e) = if hidden {
+            self.chat.next_event_logic(&mut remaining)
+        } else {
+            self.chat.next_event_budgeted(&mut remaining)
+        } {
+            // событие пропавшего канала пришло позже раскладки без него — не показывать нигде
+            if !crate::model::accept_event(&self.model, &e) {
+                continue;
+            }
+            self.chat.on_server(&e);
+            match &e {
+                proto::ServerEvent::MessageDeleted { channel_id, message_id } => self.search.on_deleted(*channel_id, *message_id),
+                proto::ServerEvent::MessageEdited { channel_id, message_id, content, .. } => self.search.on_edited(*channel_id, *message_id, content),
+                _ => {}
+            }
+            for u in self.chat.take_users() {
+                if let Some(me) = self.me.as_mut().filter(|m| m.id == u.id) {
+                    me.display_name = u.display_name.clone();
+                    me.avatar = u.avatar.clone();
+                }
+                self.people.learn(u);
+            }
+            self.friends.on_event(&e);
+            self.dms.on_event(&e);
+            self.groupcalls.on_event(&e);
+            match &e {
+                proto::ServerEvent::Summon { from, channel_id, .. } => {
+                    self.people.learn(from.clone());
+                    self.summon = Some((from.clone(), *channel_id, Instant::now()));
+                    crate::sounds::play(crate::sounds::Sound::DirectMessage);
+                    continue;
+                }
+                proto::ServerEvent::Hello => self.game_sent = None, // поток (пере)открылся — сервер забыл игру
+                proto::ServerEvent::UserUpdated { user } => self.members.forget(user.id),
+                proto::ServerEvent::Activity { user_id, .. } => self.members.forget(*user_id),
+                _ => {}
+            }
+            match &e {
+                proto::ServerEvent::MessageCreated { message } => {
+                    self.on_message(message, focused);
+                    continue;
+                }
+                proto::ServerEvent::NotifySettings { setting } => {
+                    self.notifications.on_event(setting.clone());
+                    continue;
+                }
+                proto::ServerEvent::ReadState { channel_id, last_read_id } => {
+                    self.unread.on_read(*channel_id, *last_read_id);
+                    continue;
+                }
+                _ => {}
+            }
+            if matches!(e, proto::ServerEvent::Hello | proto::ServerEvent::Resync) {
+                // поток (пере)открылся — дочитать, что могли пропустить
+                self.members.viewers_dirty_any();
+                for s in &self.model.servers {
+                    self.channel_settings.on_layout(s.id);
+                }
+                if self.screen == Screen::Main && !self.demo {
+                    self.notifications.reload();
+                    self.notifications.poll(&self.api, &self.rt, &self.ctx);
+                    self.fetch_channels();
+                    // сервер забывает игру, когда человек «не в сети»: после переподключения потока — отправить снова
+                    self.game_sent = None;
+                }
+                continue;
+            }
+            self.model.apply(&e);
+            // список справа — только видящие открытый канал: перечитать после всего, что меняет доступ
+            match &e {
+                proto::ServerEvent::LayoutChanged { server_id, .. }
+                | proto::ServerEvent::MemberUpserted { server_id, .. }
+                | proto::ServerEvent::MemberRemoved { server_id, .. } => self.members.viewers_dirty(*server_id),
+                proto::ServerEvent::ServerUpserted { server } => self.members.viewers_dirty(server.id),
+                _ => {}
+            }
+            if let proto::ServerEvent::LayoutChanged { server_id, .. } = &e {
+                self.channel_settings.on_layout(*server_id);
+            }
+            if matches!(e, proto::ServerEvent::LayoutChanged { .. } | proto::ServerEvent::ServerRemoved { .. }) {
+                self.sync_access();
+            }
+            // вступил на сервер не из этого окна (другое окно, повторный вход) — дочитать каналы и людей
+            if let proto::ServerEvent::ServerUpserted { server } = &e
+                && self.model.needs_load(server.id)
+            {
+                self.servers.reload_one(server.clone(), self.model.seq());
+            }
+        }
+    }
+
+    fn poll_calls(&mut self) {
+        if let Some(id) = self.dms.poll(&mut self.unread, &mut self.people, &self.model) {
+            self.view = View::Dm(id);
+        }
+        // групповой звонок создан — войти в него (из звонка 1 на 1 это же закрывает старый)
+        if let Some(id) = self.groupcalls.poll() {
+            self.join_voice(crate::dms::group_channel(id));
+            self.view = View::Voice;
+        }
+    }
+
+    fn background_voice(&self, _ctx: &egui::Context) -> VoiceState {
+        #[cfg(debug_assertions)]
+        if self.demo {
+            let mut vs = demo_state(_ctx.input(|i| i.time));
+            vs.watching = if std::env::var_os("MURMUR_DEMO_WATCH").is_some() {
+                vs.peers.iter().filter(|p| p.streaming).map(|p| p.identity.clone()).collect()
+            } else {
+                self.voice.snapshot().watching
+            };
+            return vs;
+        }
+        self.voice.snapshot()
+    }
+
+    fn tick_pip(&mut self, ctx: &egui::Context, vs: &VoiceState, inactive: bool) {
+        let channel = vs.channel.as_ref().filter(|_| vs.conn == Conn::Connected).map(|c| c.id);
+        if self.pip_chan != channel {
+            self.pip_chan = channel;
+            self.pip = Default::default();
+        }
+        let watching = channel.is_some() && !vs.watching.is_empty();
+        if !watching {
+            self.pip.force_off();
+            self.pip.pin(None);
+        }
+        if let Some(wait) = self.pip.tick(Instant::now(), inactive, watching, self.settings.pip_auto) {
+            ctx.request_repaint_after(wait + Duration::from_millis(20));
+        }
+    }
+
+    /// Панель внутри приложения или отдельное окно при потере фокуса.
     fn ui_pip(&mut self, ui: &mut Ui, vs: &VoiceState) {
         use crate::pip::PeerInfo;
-        let ch = vs.channel.as_ref().filter(|_| vs.conn == Conn::Connected).cloned();
-        let ch_id = ch.as_ref().map(|c| c.id);
-        if ch_id != self.pip_chan {
-            self.pip_chan = ch_id;
-            self.pip.reset();
-        }
-        let Some(ch) = ch else {
-            self.pip_away = None;
-            return;
-        };
+        let Some(ch) = vs.channel.as_ref().filter(|_| vs.conn == Conn::Connected).cloned() else { return };
         let ctx = ui.ctx().clone();
-        // Murmur неактивен: свёрнут, скрыт в трей или не в фокусе
-        let inactive = ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().focused == Some(false)) || !desktop::is_visible(self.window);
-        if inactive {
-            let since = *self.pip_away.get_or_insert_with(Instant::now);
-            if since.elapsed() < PIP_AWAY {
-                ctx.request_repaint_after(PIP_AWAY - since.elapsed() + Duration::from_millis(20));
-            }
-        } else {
-            self.pip_away = None;
-        }
-        let as_window = self.pip_away.is_some_and(|t| t.elapsed() >= PIP_AWAY);
+        let as_window = self.pip.window();
         let mut watching = vs.watching.clone();
         watching.sort();
         let infos: Vec<PeerInfo> = vs.peers.iter().map(|p| PeerInfo { identity: &p.identity, speaking: p.speaking && !p.mic_muted, streaming: p.streaming }).collect();
@@ -2691,32 +2866,39 @@ impl App {
         let mut act = None::<PipAct>;
 
         if as_window {
-            let w = self.pip_win_w.clamp(240.0, 960.0);
-            let size = vec2(w, (w * aspect).round());
+            let vid = egui::ViewportId::from_hash_of("pip-window");
+            let opening = ctx.input(|i| !i.raw.viewports.contains_key(&vid));
             let mut builder = egui::ViewportBuilder::default()
                 .with_title("Murmur — трансляция")
-                .with_inner_size(size)
-                .with_min_inner_size([240.0, 135.0])
+                .with_min_inner_size(crate::pip::WINDOW_MIN)
                 .with_decorations(false)
                 .with_active(false)
                 .with_taskbar(false);
             if self.settings.pip_topmost {
                 builder = builder.with_always_on_top();
             }
-            // где открыть: прошлое место, иначе правый нижний угол экрана (над панелью задач)
-            let monitor = ctx.input(|i| i.viewport().monitor_size);
-            if let Some((x, y, _)) = self.settings.pip_window {
-                builder = builder.with_position([x, y]);
-            } else if let Some(m) = monitor {
-                builder = builder.with_position([m.x - size.x - 24.0, m.y - size.y - 72.0]);
+            // Только при создании. Впоследствии builder.patch иначе дублирует
+            // команды размера и может вернуть окно назад при перетаскивании.
+            let initial = opening.then(|| {
+                let saved_ppp = self.settings.pip_window_ppp.filter(|v| *v > 0.0).unwrap_or(ppp);
+                let px = self.settings.pip_window.map(|(x, y, _)| pos2(x, y) * saved_ppp);
+                let (work, scale) = pip_work_area(self.window, &ctx, px);
+                let r = crate::pip::placement(work, px.map(|p| p / scale), self.pip_win_w, aspect, true);
+                (r, scale)
+            });
+            if let Some((r, _)) = initial {
+                builder = builder.with_position(r.min).with_inner_size(r.size());
             }
             let mut drawn_px = None;
-            let mut win_geom = None::<(f32, f32, f32)>;
-            let mut new_w = w;
-            let vid = egui::ViewportId::from_hash_of("pip-window");
+            let mut win_geom = None;
+            let mut new_w = self.pip_win_w;
+            #[cfg(feature = "diag")]
+            crate::diag_mem::pip_shown();
             ctx.show_viewport_immediate(vid, builder, |ui, _class| {
                 let rect = ui.max_rect();
-                drawn_px = Some(rect.size());
+                if ui.input(|i| i.viewport().visible() != Some(false)) {
+                    drawn_px = Some(rect.size() * ui.ctx().pixels_per_point());
+                }
                 let (a, resp) = pip_player(ui, rect, frame.as_ref(), &name, svol, pinned);
                 act = a;
                 if resp.drag_started() {
@@ -2728,49 +2910,63 @@ impl App {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
                 }
                 gr.on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-                // пропорции кадра: ширина решает, высота подгоняется
-                let cur = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.size()));
-                if let Some(cur) = cur {
-                    new_w = cur.x;
-                    let want_h = (cur.x * aspect).round();
-                    if (cur.y - want_h).abs() > 1.5 {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(cur.x, want_h)));
-                    }
-                }
-                if ui.ctx().input(|i| i.viewport().close_requested()) {
+                let ctx = ui.ctx();
+                if ctx.input(|i| i.viewport().close_requested()) {
                     act = Some(PipAct::Close);
                 }
-                // запомнить, где окно оставили (когда отпустили мышь)
-                let (outer, down) = ui.ctx().input(|i| (i.viewport().outer_rect, i.pointer.any_down()));
-                if let Some(o) = outer
-                    && !down
-                {
-                    win_geom = Some((o.min.x, o.min.y, new_w));
+                let (outer, down) = ctx.input(|i| (i.viewport().outer_rect, i.pointer.any_down()));
+                if let Some(o) = outer && !down {
+                    let child_ppp = ctx.pixels_per_point();
+                    let (target, scale) = initial.unwrap_or_else(|| {
+                        let (work, scale) = pip_work_area(self.window, ctx, Some(o.center() * child_ppp));
+                        let pos = o.min * (child_ppp / scale);
+                        let mut r = crate::pip::placement(work, Some(pos), new_w, aspect, true);
+                        // Не запоминать временное сужение портретного видео как выбор пользователя.
+                        if self.pip.previous_width.is_some_and(|prev| (prev - o.width()).abs() > 1.5)
+                            && (o.width() - r.width()).abs() > 1.5
+                            && (child_ppp - scale).abs() < 0.01
+                        {
+                            new_w = o.width().clamp(crate::pip::WINDOW_MIN[0], 960.0);
+                            r = crate::pip::placement(work, Some(pos), new_w, aspect, true);
+                        }
+                        (r, scale)
+                    });
+                    self.pip.previous_width = Some(o.width());
+                    let pos = target.min * (scale / child_ppp);
+                    if self.pip.reposition.needed(o.min.to_vec2(), pos.to_vec2()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                    }
+                    if self.pip.resize.needed(o.size(), target.size()) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target.size()));
+                    }
+                    if (o.min - pos).abs().max_elem() <= 1.5 && (o.size() - target.size()).abs().max_elem() <= 1.5 {
+                        win_geom = Some(((o.min.x, o.min.y, new_w), child_ppp));
+                    }
                 }
             });
-            if let Some(g) = win_geom
-                && self.settings.pip_window.is_none_or(|p| (p.0 - g.0).abs() > 1.0 || (p.1 - g.1).abs() > 1.0 || (p.2 - g.2).abs() > 1.0)
+            if let Some((g, scale)) = win_geom
+                && (self.settings.pip_window_ppp != Some(scale) || self.settings.pip_window.is_none_or(|p|
+                    (p.0 - g.0).abs() > 1.0 || (p.1 - g.1).abs() > 1.0 || (p.2 - g.2).abs() > 1.0))
             {
                 self.settings.pip_window = Some(g);
+                self.settings.pip_window_ppp = Some(scale);
                 self.settings.save();
             }
             self.pip_win_w = new_w;
             if let Some(sz) = drawn_px {
                 // размер в физических пикселях — SFU по нему выбирает качество
-                self.views_frame.insert(id.clone(), ((sz.x * ppp) as u32, (sz.y * ppp) as u32));
+                self.views_frame.insert(id.clone(), (sz.x as u32, sz.y as u32));
             }
         } else {
-            let area_rect = ctx.content_rect();
-            let w = self.pip_w.clamp(200.0, 720.0).min(area_rect.width() - 24.0);
-            let size = vec2(w, w * aspect);
-            let default_pos = pos2(area_rect.right() - size.x - 16.0, area_rect.top() + crate::frame::HEIGHT + 76.0);
-            let pos = self.pip_pos.unwrap_or(default_pos);
-            let pos = pos2(
-                pos.x.clamp(area_rect.left() + 4.0, (area_rect.right() - size.x - 4.0).max(area_rect.left() + 4.0)),
-                pos.y.clamp(area_rect.top() + 4.0, (area_rect.bottom() - size.y - 4.0).max(area_rect.top() + 4.0)),
-            );
+            let work = ctx.content_rect().shrink(4.0);
+            if work.width() < 160.0 || work.height() < 70.0 {
+                return;
+            }
+            let default = pos2(work.right() - self.pip_w - 12.0, work.top() + crate::frame::HEIGHT + 72.0);
+            let panel = crate::pip::placement(work, Some(self.pip_pos.unwrap_or(default)), self.pip_w, aspect, false);
+            let (pos, size) = (panel.min, panel.size());
             let mut new_pos = pos;
-            let mut new_w = w;
+            let mut new_w = self.pip_w;
             let mut drawn_rect = None;
             let mut moved = false;
             egui::Area::new(Id::new("pip-panel")).order(egui::Order::Foreground).fixed_pos(pos).show(&ctx, |ui| {
@@ -2785,11 +2981,12 @@ impl App {
                 let grip = Rect::from_min_size(rect.right_bottom() - vec2(22.0, 22.0), vec2(22.0, 22.0));
                 let gr = ui.interact(grip, Id::new("pip-grip"), Sense::drag());
                 if gr.dragged() {
-                    new_w = (w + gr.drag_delta().x).clamp(200.0, 720.0);
+                    new_w = (size.x + gr.drag_delta().x).clamp(200.0, 720.0);
                 }
                 moved = resp.drag_stopped() || gr.drag_stopped();
                 gr.on_hover_cursor(egui::CursorIcon::ResizeNwSe);
             });
+            let new_pos = crate::pip::placement(work, Some(new_pos), new_w, aspect, false).min;
             self.pip_pos = Some(new_pos);
             self.pip_w = new_w;
             if moved {
@@ -2802,7 +2999,10 @@ impl App {
         }
 
         match act {
-            Some(PipAct::Close) => self.pip.dismiss(),
+            Some(PipAct::Close) => {
+                self.pip.dismiss();
+                ctx.request_repaint();
+            }
             Some(PipAct::Pin) => self.pip.pin(if pinned { None } else { Some(id.clone()) }),
             Some(PipAct::Mute) => {
                 let nv = if svol <= 0.001 { 1.0 } else { 0.0 };
@@ -2816,7 +3016,7 @@ impl App {
                     desktop::show(self.window);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.pip_away = None;
+                    self.pip.return_to_main();
                 }
                 self.focus = Some(id.clone());
                 if crate::dms::group_id(&ch).is_some() {
@@ -3000,12 +3200,14 @@ impl App {
                     ui.label(RichText::new(if filter.is_empty() { "Пока пусто" } else { "Никого не нашли" }).size(13.0).color(p.text_muted));
                 });
             }
+            let now = chrono::Utc::now().timestamp();
             for (u, dm) in rows {
                 let u = self.people.resolve(u);
                 let online = self.friends.online(u.id).unwrap_or(false);
                 let activity = self.friends.list().iter().find(|f| f.user.id == u.id).and_then(|f| f.activity.clone());
                 let voice = if online { self.model.voice_of(u.id).map(|(_, c)| c.clone()) } else { None };
-                let unread = dm.map(|id| self.unread.count(id)).unwrap_or(0);
+                let muted = dm.is_some_and(|id| self.notifications.prefs.channel_muted(None, id, now));
+                let unread = dm.filter(|_| !muted).map(|id| self.unread.count(id)).unwrap_or(0);
                 let active = dm.is_some_and(|id| self.view == View::Dm(id));
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
@@ -3016,7 +3218,14 @@ impl App {
                 self.people.paint(ui.painter(), av, 15.0, &u, 0.0, !online);
                 crate::friends::status_dot(ui.painter(), av + vec2(11.0, 11.0), online, p.surface);
                 let x = rect.left() + 44.0;
-                let right = if unread > 0 { 34.0 } else { 6.0 };
+                if let Some(id) = dm {
+                    let mut change = None;
+                    crate::notify_menu::Menus { prefs: &self.notifications.prefs, now, change: &mut change }.dm_row(ui, &resp, id);
+                    if let Some(setting) = change {
+                        self.save_notification(setting);
+                    }
+                }
+                let right = if unread > 0 || muted { 34.0 } else { 6.0 };
                 let sub = crate::members_ui::sub_line(voice.as_ref(), activity.as_ref(), online);
                 let name_c = if unread > 0 || active { p.text } else { p.text_muted };
                 let name = crate::banner::truncate_galley(ui.painter(), u.shown_name(), if unread > 0 { t::bold(14.0) } else { t::semibold(14.0) }, name_c, rect.right() - x - right);
@@ -3832,22 +4041,7 @@ impl App {
     /// Сообщает движку, какие трансляции видны и какого они размера; невидимые SFU ставит на паузу.
     fn report_views(&mut self, vs: &VoiceState) {
         let seen = std::mem::take(&mut self.views_frame);
-        for id in &vs.watching {
-            let (visible, w, h) = match seen.get(id) {
-                Some(&(w, h)) => (true, w, h),
-                None => (false, 0, 0),
-            };
-            let changed = |a: u32, b: u32| (a as f32 - b as f32).abs() > 0.2 * a.max(b).max(1) as f32;
-            let send = match self.views_sent.get(id) {
-                None => true,
-                Some(&(v, pw, ph)) => v != visible || (visible && (changed(pw, w) || changed(ph, h))),
-            };
-            if send {
-                self.views_sent.insert(id.clone(), (visible, w, h));
-                self.voice.send(Cmd::StreamView { identity: id.clone(), visible, width: w, height: h });
-            }
-        }
-        self.views_sent.retain(|id, _| vs.watching.contains(id));
+        report_stream_views(&mut self.views_sent, &vs.watching, &seen, |cmd| self.voice.send(cmd));
     }
 
     /// Фокус/полный экран: сброс, если трансляция закончилась; клавиши F11 и Esc.
@@ -3983,15 +4177,18 @@ impl App {
 
     /// Указка и управление: запрос, плашка «Забрать», уведомления; запрос поднимает окно из трея.
     fn ui_remote(&mut self, ctx: &egui::Context, vs: &VoiceState) {
+        self.sync_remote_focus(vs, ctx.input(|i| i.focused));
+        crate::remote_ui::host_dialog(ctx, vs, &self.voice);
+        crate::remote_ui::host_bar(ctx, vs, &self.voice);
+        crate::remote_ui::notice(ctx, vs);
+    }
+
+    fn sync_remote_focus(&mut self, vs: &VoiceState, focused: bool) {
         let n = vs.rc_host.pending.len();
         if n > self.rc_asked && !desktop::is_visible(self.window) {
             desktop::show(self.window);
         }
         self.rc_asked = n;
-        crate::remote_ui::host_dialog(ctx, vs, &self.voice);
-        crate::remote_ui::host_bar(ctx, vs, &self.voice);
-        crate::remote_ui::notice(ctx, vs);
-        let focused = ctx.input(|i| i.focused);
         if self.rc_focus != Some(focused) {
             self.rc_focus = Some(focused);
             self.voice.send(Cmd::RcGuestFocus(focused));
@@ -3999,7 +4196,7 @@ impl App {
     }
 
     fn ui_banner(&mut self, ui: &mut Ui, vs: &VoiceState) {
-        if let Some(n) = &self.summon_error {
+        if let Some(n) = self.notifications.error.as_ref().or(self.summon_error.as_ref()) {
             let mut hide = false;
             egui::Area::new(Id::new("summon-error"))
                 .order(egui::Order::Foreground)
@@ -4011,13 +4208,13 @@ impl App {
                         .corner_radius(CornerRadius::same(255))
                         .inner_margin(Margin::symmetric(16, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("{}  Не удалось позвать: {n}   {}", ph::BELL_RINGING, ph::X)).color(t::p().danger_text).size(13.5));
+                            ui.label(RichText::new(format!("{}  {n}   {}", ph::BELL_RINGING, ph::X)).color(t::p().danger_text).size(13.5));
                         })
                         .response
                         .interact(Sense::click());
                     hide = r.on_hover_text("Скрыть").clicked();
                 });
-            if hide {
+            if hide && self.notifications.error.take().is_none() {
                 self.summon_error = None;
             }
         }
@@ -4492,7 +4689,7 @@ impl App {
         let s = &mut self.settings;
         for (text, tip, val) in [
             ("Личные сообщения", "", &mut s.notify_dm),
-            ("Упоминания и ответы", "В каналах уведомляют только упоминания (@ник, @все) и ответы; остальное — просто счётчик непрочитанных", &mut s.notify_mention),
+            ("Уведомления в каналах", "По умолчанию приходят упоминания и ответы. Этот переключатель действует и на каналы с режимом «Все».", &mut s.notify_mention),
             ("Входящие звонки", "", &mut s.notify_call),
             ("Всплывающее окно Windows", "Когда окно Murmur не в фокусе; клик открывает чат", &mut s.notify_toast),
             ("Мигание в панели задач", "", &mut s.notify_flash),
@@ -5669,11 +5866,19 @@ pub fn start_watchdog(ctx: egui::Context) {
 }
 
 impl eframe::App for App {
-    /// Вызывается и когда окно спрятано/свёрнуто (тогда `ui` не вызывается): трей, выход, обновления.
+    fn wants_hidden_ui(&self) -> bool {
+        self.pip.window()
+    }
+
+    /// Работает и до открытия первого окна PiP, без прохода UI.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "diag")]
+        let mut stage = crate::diag_mem::stage("logic");
         UI_BEAT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-        UI_VISIBLE.store(desktop::is_visible(self.window), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diag")]
+        crate::diag_mem::on_logic(ctx);
         self.updater.poll();
+        self.notifications.poll(&self.api, &self.rt, ctx);
         #[cfg(debug_assertions)]
         self.debug_update_hooks();
         self.handle_close(ctx);
@@ -5688,9 +5893,47 @@ impl eframe::App for App {
                 self.hide_until = None;
             }
         }
+        // До первого кадра eframe ещё не показал HWND. В трее SW_HIDE
+        // может не отразиться в minimized/occluded.
+        let hidden = root_hidden(ctx, desktop::is_visible(self.window));
+        self.hidden_voice = None;
+        if hidden && self.screen == Screen::Main {
+            #[cfg(feature = "diag")]
+            stage.switch("background events");
+            self.chat.ensure_stream();
+            self.process_events(true);
+            self.poll_calls();
+            self.sync_notifications();
+            if self.chat.unauthorized() {
+                self.logout();
+                self.pip.return_to_main();
+                return;
+            }
+            #[cfg(feature = "diag")]
+            stage.switch("background voice");
+            let vs = self.background_voice(ctx);
+            self.process_calls(None, &vs);
+            self.sync_remote_focus(&vs, false);
+            let was_window = self.pip.window();
+            self.tick_pip(ctx, &vs, true);
+            self.views_frame.clear();
+            if !self.pip.window() {
+                self.report_views(&vs);
+            } else if !was_window {
+                // eframe выбрал logic-only до вызова logic. Следующий проход
+                // создаст окно, даже если видео уже на паузе.
+                ctx.request_repaint();
+            }
+            self.hidden_voice = Some(vs);
+        }
+        UI_VISIBLE.store(!hidden || self.pip.window(), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "diag")]
+        crate::diag_mem::on_ui();
+        #[cfg(feature = "diag")]
+        let mut stage = crate::diag_mem::stage("ui");
         // Отладка: MURMUR_GALLERY=1 — только витрина набора деталей.
         #[cfg(debug_assertions)]
         if std::env::var_os("MURMUR_GALLERY").is_some() {
@@ -5720,84 +5963,12 @@ impl eframe::App for App {
             self.settings.recent_emoji = r;
             self.settings.save();
         }
-        while let Some(e) = self.chat.next_event() {
-            // событие пропавшего канала пришло позже раскладки без него — не показывать нигде
-            if !crate::model::accept_event(&self.model, &e) {
-                continue;
-            }
-            self.chat.on_server(&e);
-            match &e {
-                proto::ServerEvent::MessageDeleted { channel_id, message_id } => self.search.on_deleted(*channel_id, *message_id),
-                proto::ServerEvent::MessageEdited { channel_id, message_id, content, .. } => self.search.on_edited(*channel_id, *message_id, content),
-                _ => {}
-            }
-            for u in self.chat.take_users() {
-                if let Some(me) = self.me.as_mut().filter(|m| m.id == u.id) {
-                    me.display_name = u.display_name.clone();
-                    me.avatar = u.avatar.clone();
-                }
-                self.people.learn(u);
-            }
-            self.friends.on_event(&e);
-            self.dms.on_event(&e);
-            self.groupcalls.on_event(&e);
-            match &e {
-                proto::ServerEvent::Summon { from, channel_id, .. } => {
-                    self.people.learn(from.clone());
-                    self.summon = Some((from.clone(), *channel_id, Instant::now()));
-                    crate::sounds::play(crate::sounds::Sound::DirectMessage);
-                    continue;
-                }
-                proto::ServerEvent::Hello => self.game_sent = None, // поток (пере)открылся — сервер забыл игру
-                proto::ServerEvent::UserUpdated { user } => self.members.forget(user.id),
-                proto::ServerEvent::Activity { user_id, .. } => self.members.forget(*user_id),
-                _ => {}
-            }
-            match &e {
-                proto::ServerEvent::MessageCreated { message } => {
-                    self.on_message(message);
-                    continue;
-                }
-                proto::ServerEvent::ReadState { channel_id, last_read_id } => {
-                    self.unread.on_read(*channel_id, *last_read_id);
-                    continue;
-                }
-                _ => {}
-            }
-            if matches!(e, proto::ServerEvent::Hello | proto::ServerEvent::Resync) {
-                // поток (пере)открылся — дочитать, что могли пропустить
-                self.members.viewers_dirty_any();
-                for s in &self.model.servers {
-                    self.channel_settings.on_layout(s.id);
-                }
-                if self.screen == Screen::Main && !self.demo {
-                    self.fetch_channels();
-                    // сервер забывает игру, когда человек «не в сети»: после переподключения потока — отправить снова
-                    self.game_sent = None;
-                }
-                continue;
-            }
-            self.model.apply(&e);
-            // список справа — только видящие открытый канал: перечитать после всего, что меняет доступ
-            match &e {
-                proto::ServerEvent::LayoutChanged { server_id, .. }
-                | proto::ServerEvent::MemberUpserted { server_id, .. }
-                | proto::ServerEvent::MemberRemoved { server_id, .. } => self.members.viewers_dirty(*server_id),
-                proto::ServerEvent::ServerUpserted { server } => self.members.viewers_dirty(server.id),
-                _ => {}
-            }
-            if let proto::ServerEvent::LayoutChanged { server_id, .. } = &e {
-                self.channel_settings.on_layout(*server_id);
-            }
-            if matches!(e, proto::ServerEvent::LayoutChanged { .. } | proto::ServerEvent::ServerRemoved { .. }) {
-                self.sync_access();
-            }
-            // вступил на сервер не из этого окна (другое окно, повторный вход) — дочитать каналы и людей
-            if let proto::ServerEvent::ServerUpserted { server } = &e
-                && self.model.needs_load(server.id)
-            {
-                self.servers.reload_one(server.clone(), self.model.seq());
-            }
+        if self.hidden_voice.is_none() {
+            #[cfg(feature = "diag")]
+            stage.switch("events");
+            self.process_events(false);
+            #[cfg(feature = "diag")]
+            stage.switch("poll");
         }
         self.search.on_result();
         self.search.refetch(&self.api, self.rt.handle(), &self.ctx);
@@ -5813,13 +5984,8 @@ impl eframe::App for App {
         }
         self.members.poll(&mut self.model);
         self.sync_activity();
-        if let Some(id) = self.dms.poll(&mut self.unread, &mut self.people, &self.model) {
-            self.view = View::Dm(id);
-        }
-        // групповой звонок создан — войти в него (из звонка 1 на 1 это же закрывает старый)
-        if let Some(id) = self.groupcalls.poll() {
-            self.join_voice(crate::dms::group_channel(id));
-            self.view = View::Voice;
+        if self.hidden_voice.is_none() {
+            self.poll_calls();
         }
         if let Some(e) = self.dms.error.take() {
             self.friends.show_error(e);
@@ -5828,9 +5994,11 @@ impl eframe::App for App {
             self.view = View::Friends;
         }
         if self.screen == Screen::Main {
-            self.sync_read(ui.input(|i| i.focused));
+            self.sync_read(self.hidden_voice.is_none() && ui.input(|i| i.focused));
         }
-        self.sync_notifications();
+        if self.hidden_voice.is_none() {
+            self.sync_notifications();
+        }
         self.chat.set_gif_animate(self.settings.gif_animate);
         crate::frame::set_cat_asleep(self.friends.all_offline());
         self.channel_list.poll(&mut self.model);
@@ -5853,6 +6021,30 @@ impl eframe::App for App {
         if self.screen == Screen::Main && self.chat.unauthorized() {
             self.logout();
         }
+        // Оставляем обработку событий, уведомлений и прав доступа выше.
+        // Скрытую сцену не строим и её видеотекстуры не загружаем.
+        if let Some(vs) = self.hidden_voice.take() {
+            if self.screen == Screen::Main {
+                self.chat.ensure_stream();
+                self.leave_if_gone(&vs);
+                self.enforce_voice_rights(&vs);
+                if self.pip.window() {
+                    #[cfg(debug_assertions)]
+                    if self.demo {
+                        self.demo_frames(ui, &vs);
+                    }
+                    #[cfg(feature = "diag")]
+                    stage.switch("background PiP");
+                    self.ui_pip(ui, &vs);
+                    self.report_views(&vs);
+                }
+            } else {
+                self.pip.return_to_main();
+            }
+            return;
+        }
+        #[cfg(feature = "diag")]
+        stage.switch("main window");
         // В полноэкранном просмотре трансляции рамки нет.
         if !self.fullscreen {
             let badge = self.updater.available.as_ref().map(|i| format!("Обновление {}", i.version));
@@ -5989,9 +6181,6 @@ enum Item<'a> {
     Stream(&'a Peer),
 }
 
-/// Сколько Murmur должен быть неактивен, чтобы плеер переехал в окно ОС.
-const PIP_AWAY: Duration = Duration::from_millis(1500);
-
 /// Содержимое мини-плеера (общее для панели и окна ОС): видео, имя и кнопки при наведении. Возвращает действие и отклик
 /// на весь прямоугольник (перетаскивание обрабатывает хозяин: панель двигает себя, окно — StartDrag).
 fn pip_player(ui: &mut Ui, rect: Rect, frame: Option<&crate::video::Frame>, name: &str, svol: f32, pinned: bool) -> (Option<PipAct>, egui::Response) {
@@ -5999,7 +6188,10 @@ fn pip_player(ui: &mut Ui, rect: Rect, frame: Option<&crate::video::Frame>, name
     let radius = CornerRadius::same(10);
     ui.painter().rect_filled(rect, radius, Color32::BLACK);
     match frame {
-        Some(f) => egui::Image::new(egui::load::SizedTexture::new(f.texture, rect.size())).corner_radius(radius).paint_at(ui, rect),
+        Some(f) => {
+            let video = fit_rect(rect, f.size);
+            egui::Image::new(egui::load::SizedTexture::new(f.texture, video.size())).corner_radius(radius).paint_at(ui, video);
+        }
         None => egui::Spinner::new().size(28.0).color(t::p().accent).paint_at(ui, Rect::from_center_size(rect.center(), vec2(28.0, 28.0))),
     }
     let hovered = ui.rect_contains_pointer(rect);
@@ -6009,7 +6201,8 @@ fn pip_player(ui: &mut Ui, rect: Rect, frame: Option<&crate::video::Frame>, name
         act = Some(PipAct::Expand);
     }
     if hovered {
-        chip(ui.painter(), rect.left_bottom() + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, &format!("{}  {}", ph::MONITOR, name), ON_VIDEO);
+        let label = ui.painter().with_clip_rect(Rect::from_min_max(rect.min, rect.max - vec2(24.0, 0.0)));
+        chip(&label, rect.left_bottom() + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, &format!("{}  {}", ph::MONITOR, name), ON_VIDEO);
         let btn = |ui: &Ui, c: Pos2, icon: &str, tip: &str, key: &str| {
             let r = Rect::from_center_size(c, vec2(32.0, 32.0));
             let rr = ui.interact(r, Id::new(("pip-btn", key)), Sense::click());
@@ -6127,6 +6320,14 @@ fn chip(painter: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: C
 /// Кнопка капсулы, которую гасит отсутствие права: неактивна, в подсказке — почему.
 fn dock_icon_if(ui: &mut Ui, allowed: bool, icon: &str, style: DockStyle, tip: &str, denied: &str) -> egui::Response {
     ui.add_enabled_ui(allowed, |ui| kit::dock_icon(ui, icon, style, tip)).inner.on_disabled_hover_text(denied)
+}
+
+/// Номер группового звонка, который показываем в колонке серверов.
+fn group_call_in_rail(vs: &VoiceState) -> Option<i64> {
+    if vs.conn == Conn::Idle {
+        return None;
+    }
+    vs.channel.as_ref().and_then(crate::dms::group_id)
 }
 
 /// Куда перейти, когда пропал канал `gone`. Его сервер помнит модель, поэтому неважно, успел ли канал попасть в список
@@ -6688,6 +6889,189 @@ mod rights_tests {
         let r = VoiceRights { speak: false, camera: true, stream: false };
         assert_eq!(r.fixes(true, true, true), (true, false, true));
         assert_eq!(r.fixes(false, true, false), (false, false, false), "уже выключено — ничего не шлём");
+    }
+}
+
+/// Точка выбора монитора — в глобальных физических пикселях, результат — в пунктах egui.
+fn pip_work_area(window: Window, ctx: &egui::Context, px: Option<Pos2>) -> (Rect, f32) {
+    if let Some(work) = desktop::work_area(window, px.map(|p| [p.x.round() as i32, p.y.round() as i32])) {
+        let scale = work.scale * ctx.zoom_factor();
+        let point = |[x, y]: [i32; 2]| pos2(x as f32, y as f32) / scale;
+        (Rect::from_min_max(point(work.min), point(work.max)), scale)
+    } else {
+        let size = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(880.0, 560.0));
+        (Rect::from_min_size(Pos2::ZERO, size), ctx.pixels_per_point())
+    }
+}
+
+fn root_hidden(ctx: &egui::Context, window_visible: bool) -> bool {
+    ctx.input(|i| i.viewport().visible() == Some(false)) || (ctx.cumulative_pass_nr() > 0 && !window_visible)
+}
+
+fn report_stream_views(
+    sent: &mut HashMap<String, (bool, u32, u32)>,
+    watching: &[String],
+    seen: &HashMap<String, (u32, u32)>,
+    mut send_view: impl FnMut(Cmd),
+) {
+    for id in watching {
+        let (visible, w, h) = match seen.get(id) {
+            Some(&(w, h)) if w > 0 && h > 0 => (true, w, h),
+            _ => (false, 0, 0),
+        };
+        let changed = |a: u32, b: u32| (a as f32 - b as f32).abs() > 0.2 * a.max(b).max(1) as f32;
+        let send = match sent.get(id) {
+            None => true,
+            Some(&(v, pw, ph)) => v != visible || (visible && (changed(pw, w) || changed(ph, h))),
+        };
+        if send {
+            sent.insert(id.clone(), (visible, w, h));
+            send_view(Cmd::StreamView { identity: id.clone(), visible, width: w, height: h });
+        }
+    }
+    sent.retain(|id, _| watching.contains(id));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cmd, Conn, VoiceState, group_call_in_rail, report_stream_views};
+    use std::collections::HashMap;
+    use crate::dms::group_channel;
+
+    #[test]
+    fn pip_player_preserves_aspect_and_all_four_buttons() {
+        use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Rect, Shape, TextureId, vec2};
+        for scale in [1.0, 1.5] {
+            for size in [[1600, 900], [900, 1600], [2100, 900]] {
+                let ctx = Context::default();
+                crate::theme::install_for_test(&ctx);
+                let frame = crate::video::Frame { texture: TextureId::User(7), size, fps: 30.0, stale: false };
+                let work = Rect::from_min_size(Default::default(), vec2(880.0, 560.0));
+                let rect = crate::pip::placement(work, Some(work.min), 240.0, size[1] as f32 / size[0] as f32, true);
+                let draw = |events| {
+                    let mut input = RawInput { screen_rect: Some(rect), events, ..Default::default() };
+                    input.viewports.get_mut(&input.viewport_id).unwrap().native_pixels_per_point = Some(scale);
+                    let mut action = None;
+                    let mut out = ctx.run_ui(input, |ui| {
+                        action = super::pip_player(ui, rect, Some(&frame), "Murmur", 1.0, false).0;
+                    });
+                    out.textures_delta.clear();
+                    (out, action)
+                };
+                draw(vec![]);
+                let (out, _) = draw(vec![Event::PointerMoved(rect.center())]);
+                let image = out.shapes.iter().find(|s| s.shape.texture_id() == frame.texture).unwrap();
+                let bounds = image.shape.visual_bounding_rect();
+                assert!(rect.expand(1.0).contains_rect(bounds));
+                assert!((bounds.size() - super::fit_rect(rect, size).size()).abs().max_elem() <= 1.1);
+                let buttons: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius == 16.0 => Some(c.center),
+                    _ => None,
+                }).collect();
+                assert_eq!(buttons.len(), 4);
+                for (i, center) in buttons.into_iter().enumerate() {
+                    assert!(rect.shrink(16.0).contains(center));
+                    let button = |pressed| Event::PointerButton {
+                        pos: center, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    };
+                    draw(vec![Event::PointerMoved(center), button(true)]);
+                    let (_, action) = draw(vec![button(false)]);
+                    use super::PipAct::*;
+                    assert!(matches!((i, action), (0, Some(Close)) | (1, Some(Expand)) | (2, Some(Mute)) | (3, Some(Pin))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pip_hidden_root_distinguishes_startup_tray_and_focus_loss() {
+        let ctx = eframe::egui::Context::default();
+        assert!(!super::root_hidden(&ctx, false));
+        ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+        assert!(super::root_hidden(&ctx, false));
+        for (minimized, occluded, hidden) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut input = eframe::egui::RawInput::default();
+            let root = input.viewports.get_mut(&input.viewport_id).unwrap();
+            root.minimized = Some(minimized);
+            root.occluded = Some(occluded);
+            root.focused = Some(false);
+            let _ = ctx.run_logic(&input, |ctx| assert_eq!(super::root_hidden(ctx, true), hidden));
+        }
+    }
+
+    #[test]
+    fn pip_reports_only_visible_video_and_restores_scene() {
+        let mut sent = HashMap::new();
+        let watching = ["a".to_owned(), "b".to_owned()];
+        let mut report = |views: &[(&str, u32, u32)]| {
+            let seen = views.iter().map(|&(id, w, h)| (id.to_owned(), (w, h))).collect();
+            let mut changes = Vec::new();
+            report_stream_views(&mut sent, &watching, &seen, |cmd| {
+                let Cmd::StreamView { identity, visible, width, height } = cmd else { panic!() };
+                changes.push((identity, visible, width, height));
+            });
+            changes
+        };
+        let scene = [("a", 1920, 1080), ("b", 1280, 720)];
+        let initial = report(&scene);
+        assert_eq!(initial.len(), 2);
+        assert_eq!(report(&[]), [("a".into(), false, 0, 0), ("b".into(), false, 0, 0)]);
+        assert!(report(&[]).is_empty());
+        assert_eq!(report(&[("a", 600, 338)]), [("a".into(), true, 600, 338)]);
+        assert!(report(&[("a", 601, 338)]).is_empty());
+        assert_eq!(report(&[("b", 400, 225)]), [("a".into(), false, 0, 0), ("b".into(), true, 400, 225)]);
+        assert_eq!(report(&scene), initial);
+        assert_eq!(report(&[("a", 400, 225)]), [("a".into(), true, 400, 225), ("b".into(), false, 0, 0)]);
+        assert_eq!(report(&[]), [("a".into(), false, 0, 0)]);
+    }
+
+    #[test]
+    fn group_call_in_rail_depends_on_channel_and_connection() {
+        let mut vs = VoiceState { channel: Some(group_channel(7)), ..Default::default() };
+        assert_eq!(group_call_in_rail(&vs), None);
+
+        for conn in [Conn::Connecting, Conn::Connected, Conn::Reconnecting, Conn::Rejoining { attempt: 1 }] {
+            vs.conn = conn;
+            assert_eq!(group_call_in_rail(&vs), Some(7));
+        }
+
+        vs.conn = Conn::Connected;
+        vs.channel = Some(proto::Channel { id: 8, name: "ЛС".into(), ..group_channel(7) });
+        assert_eq!(group_call_in_rail(&vs), None);
+        vs.channel = Some(proto::Channel { id: 9, server_id: 1, name: "Голос".into(), ..group_channel(7) });
+        assert_eq!(group_call_in_rail(&vs), None);
+        vs.channel = None;
+        assert_eq!(group_call_in_rail(&vs), None);
+    }
+
+    #[test]
+    fn group_call_rail_button_reports_click() {
+        use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Shape};
+
+        let ctx = Context::default();
+        crate::theme::install_for_test(&ctx);
+        let frame = |events| {
+            let mut clicked = false;
+            let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                clicked = crate::dms::group_rail_button(ui, 3, false);
+            });
+            out.textures_delta.clear();
+            (out, clicked)
+        };
+        let (out, clicked) = frame(vec![]);
+        assert!(!clicked);
+        let center = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Circle(circle) if circle.radius == 22.0 => Some(circle.center),
+            _ => None,
+        }).expect("круглый значок звонка");
+        let button = |pressed| Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(!frame(vec![Event::PointerMoved(center), button(true)]).1);
+        assert!(frame(vec![button(false)]).1);
     }
 }
 

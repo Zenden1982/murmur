@@ -10,7 +10,7 @@ use proto::{
 use tower_http::{services::ServeDir, trace::TraceLayer};
 
 use crate::{
-    AppState, SESSION_TTL, access_api::{self, CATEGORY, CHANNEL}, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, profile, releases, roles, search, servers, voice,
+    AppState, SESSION_TTL, access_api::{self, CATEGORY, CHANNEL}, account, channels, chat, dm, events, friends, gifs, groupcalls, images, invites, notify_settings, profile, releases, roles, search, servers, voice,
     db::{self},
     error::{AppError, AppResult},
     extract::{ApiJson, AuthUser, ClientIp},
@@ -98,6 +98,7 @@ pub fn router(state: AppState) -> Router {
         .route("/calls/{id}", axum::routing::delete(groupcalls::hang_up))
         .route("/unread", get(dm::unread))
         .route("/channels/{id}/read", post(dm::read))
+        .route("/notify-settings", get(notify_settings::list).put(notify_settings::put))
         .route("/servers", get(servers::list).post(servers::create))
         .route("/servers/{id}", axum::routing::patch(servers::update).delete(servers::delete))
         .route(

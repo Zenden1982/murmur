@@ -268,6 +268,7 @@ pub(crate) async fn with_attachments(state: &AppState, rows: Vec<MessageRow>) ->
                 quotes.get(&id).filter(|(ch, _)| *ch == r.channel_id).map_or(ReplyQuote::Deleted, |(_, q)| q.clone())
             }),
             reply_ping: false,
+            mention_everyone: None,
         })
         .collect())
 }
@@ -485,10 +486,18 @@ pub async fn send_message(
     crate::dm::mark_read(&state.inner.db, user.id, id, mid).await?;
 
     let msg = load_message(&state, id, mid).await?;
+    // Есть ли право «Упоминать @все» и упоминание всех в тексте: личный признак события (в ЛС права нет — Some(false)).
     // Пока ждали очереди, сообщение могли удалить или поставить реакцию: в событие идёт то, что есть сейчас.
+    let mention_everyone = Some(
+        target.member.as_ref().is_some_and(|m| proto::perm::has(m.perms, proto::perm::MENTION_EVERYONE))
+            && proto::mentions_everyone(&content),
+    );
     let event = async {
         match load_message(&state, id, mid).await {
-            Ok(message) => Ok(Some(ServerEvent::MessageCreated { message })),
+            Ok(mut message) => {
+                message.mention_everyone = mention_everyone;
+                Ok(Some(ServerEvent::MessageCreated { message }))
+            }
             Err(AppError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
